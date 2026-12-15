@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS files(
     keywords TEXT,
     source_url TEXT,
     confidence REAL,
-    status TEXT NOT NULL,          -- planned | moved | undone
+    status TEXT NOT NULL,          -- planned | moved | kept (stays where it is) | undone (older installs)
     classified_at TEXT,
     moved_at TEXT
 );
@@ -92,6 +92,13 @@ class Store:
 
     def moved(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM files WHERE status='moved' ORDER BY moved_at, id").fetchall()
+
+    def kept(self) -> list[sqlite3.Row]:
+        """Files the person wants left where they are. `cur_path` is where each one sits."""
+        return self.db.execute("SELECT * FROM files WHERE status='kept' ORDER BY id").fetchall()
+
+    def drop_file(self, file_id: int) -> None:
+        self.db.execute("DELETE FROM files WHERE id=?", (file_id,))
 
     def get_file(self, file_id: int) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()

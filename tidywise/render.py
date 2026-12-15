@@ -1,6 +1,9 @@
-"""Generate Markdown files from the database: AGENTS.md, Topics/*/_index.md, Links/*.md, Days/*.md."""
+"""Generate what the database knows as files in the destination: AGENTS.md, Topics/*/_index.md, Links/*.md,
+Days/*.md and Recent/ (shortcuts to the files sorted lately)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
@@ -18,6 +21,23 @@ def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
+
+
+GENERATED = "> Generated automatically by `tidywise` on "
+
+
+def _write_agents(path: Path, text: str) -> None:
+    """Like _write, but a new "generated on" time alone is no reason to rewrite the file (and have every
+    backup and sync tool pick it up again)."""
+    def body(t: str) -> list[str]:
+        return [line for line in t.splitlines() if not line.startswith(GENERATED)]
+    try:
+        if body(path.read_text(encoding="utf-8")) == body(text):
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
 def _remove_stale(path: Path, header: str) -> None:
@@ -54,10 +74,125 @@ def _day(iso: str | None) -> str:
     return (iso or "")[:10]
 
 
+def fingerprint(cfg: Config, store: Store) -> str:
+    """Changes whenever render() would write something different: sorted files, links, searches, topics,
+    the destination, the date – and what is on disk: the folders Tidywise looks in and what stays in them,
+    whether each sorted file is still there, which of them are recent enough for a shortcut, and whether
+    the generated files themselves still exist."""
+    db = store.db
+    h = hashlib.sha256()
+    h.update(repr((str(cfg.root), cfg.subfolders, date.today().isoformat(),
+                   [(t.slug, t.name, t.description) for t in cfg.topics])).encode())
+    since = _recent_since()
+    indexes: set[Path] = set()
+    for row in db.execute("SELECT id, cur_path, topic, name, summary, keywords, source_url, moved_at, new_topic, confidence "
+                          "FROM files WHERE status='moved' ORDER BY id"):
+        h.update(repr(tuple(row)).encode())
+        there = bool(row["cur_path"]) and os.path.isfile(row["cur_path"])
+        h.update(repr((there, (row["moved_at"] or "") >= since)).encode())
+        if row["cur_path"]:
+            indexes.add(Path(row["cur_path"]).parent / "_index.md")
+    h.update(repr(sorted(str(p) for p in indexes if not p.exists())).encode())
+    h.update(repr((cfg.recent_dir.is_dir(), cfg.recent_dir.is_symlink())).encode())
+    for folder in cfg.watch:  # AGENTS.md lists the folders that stay where they are
+        try:
+            names = sorted(e.name for e in os.scandir(folder) if e.is_dir(follow_symlinks=False))
+        except OSError:
+            names = None
+        h.update(repr((str(folder), names)).encode())
+    for row in db.execute("SELECT coalesce(topic,''), count(*), coalesce(sum(visits),0), coalesce(max(last_visit),''), "
+                          "coalesce(sum(length(title)),0) FROM links GROUP BY topic ORDER BY 1"):
+        h.update(repr(tuple(row)).encode())
+    h.update(repr(tuple(db.execute("SELECT count(*), coalesce(max(at),'') FROM searches").fetchone())).encode())
+    return h.hexdigest()
+
+
+def render_if_changed(cfg: Config, store: Store) -> bool:
+    """render(), but only when there is something new to write – the regular background run mostly finds nothing.
+    Returns whether it wrote."""
+    key = fingerprint(cfg, store)
+    if store.get_meta("render_key") == key and (cfg.root / "AGENTS.md").exists():
+        return False
+    render(cfg, store)
+    return True
+
+
+def _recent_since() -> str:
+    """Files sorted after this moment get a shortcut in Recent/."""
+    return (datetime.now() - timedelta(days=RECENT_DAYS)).isoformat(timespec="seconds")
+
+
+def _sorted_into(cfg: Config, target: Path) -> str:
+    """The topic folder (or the inbox) a sorted file sits in – also below a year or month subfolder."""
+    try:
+        return target.relative_to(cfg.topics_dir).parts[0]
+    except (ValueError, IndexError):
+        return target.parent.name
+
+
+def _is_our_shortcut(cfg: Config, link: str) -> bool:
+    try:
+        target = Path(os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link))))
+    except OSError:
+        return False
+    return cfg.topics_dir in target.parents or cfg.inbox_dir in target.parents
+
+
+def _recent_links(cfg: Config, store: Store, moved) -> None:
+    """Recent/: one shortcut per file sorted in the last RECENT_DAYS days, dated when it was sorted. Finder and
+    every Open dialog can list them by date – the answer to "where did that download go?" without the app."""
+    folder = cfg.recent_dir
+    if folder.is_symlink():  # someone pointed Recent/ somewhere else: that place is theirs, not ours
+        return
+    since = _recent_since()
+    wanted: dict[str, tuple[str, float]] = {}  # shortcut name → (relative target, when it was sorted)
+    for r in moved:  # newest first
+        if not r["cur_path"] or (r["moved_at"] or "") < since:
+            continue
+        target = Path(r["cur_path"])
+        if not target.is_file():  # moved or deleted outside Tidywise
+            continue
+        name = target.name
+        where = _sorted_into(cfg, target)
+        if name in wanted:  # same name in two topics: say which is which
+            name = f"{target.stem} ({where}){target.suffix}"
+        n = 2
+        while name in wanted:
+            name = f"{target.stem} ({where} {n}){target.suffix}"
+            n += 1
+        try:
+            when = datetime.fromisoformat(r["moved_at"]).timestamp()
+        except ValueError:
+            when = target.stat().st_mtime
+        wanted[name] = (os.path.relpath(target, folder), when)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            made = set(json.loads(store.get_meta("recent_made") or "[]"))
+        except ValueError:
+            made = set()
+        for entry in os.scandir(folder):
+            # Only ever our own shortcuts: the names we wrote down when we made them, and only while they
+            # still lead into the sorted folders. A file or a link someone else put here stays.
+            if entry.name in made and entry.is_symlink() and _is_our_shortcut(cfg, entry.path) \
+                    and (entry.name not in wanted or os.readlink(entry.path) != wanted[entry.name][0]):
+                os.unlink(entry.path)
+        for name, (target, when) in wanted.items():
+            link = folder / name
+            if not os.path.lexists(link):
+                os.symlink(target, link)
+                os.utime(link, (when, when), follow_symlinks=False)
+                made.add(name)
+        made = {n for n in made if os.path.islink(folder / n)}
+        store.set_meta("recent_made", json.dumps(sorted(made)))
+    except OSError as e:
+        print(f"  ! {folder.name}/ could not be updated: {e}")
+
+
 def render(cfg: Config, store: Store) -> None:
     cfg.ensure_dirs()
     db = store.db
-    moved = db.execute("SELECT * FROM files WHERE status='moved' ORDER BY moved_at DESC").fetchall()
+    moved = db.execute("SELECT * FROM files WHERE status='moved' ORDER BY moved_at DESC, id DESC").fetchall()
     links = db.execute("SELECT * FROM links WHERE topic IS NOT NULL ORDER BY last_visit DESC").fetchall()
     searches = db.execute("SELECT * FROM searches ORDER BY at DESC").fetchall()
     names = {t.slug: t.name for t in cfg.topics}
@@ -165,7 +300,10 @@ def render(cfg: Config, store: Store) -> None:
         if p.stem not in active_days and len(p.stem) == 10 and p.stem[4] == p.stem[7] == "-":
             _remove_stale(p, f"# {p.stem}\n")
 
-    _write(cfg.root / "AGENTS.md", _agents_md(cfg, all_topics, moved, links, searches, files_by_topic, links_by_topic))
+    _recent_links(cfg, store, moved)
+    _write_agents(cfg.root / "AGENTS.md", _agents_md(cfg, all_topics, moved, links, searches, files_by_topic, links_by_topic))
+    store.set_meta("render_key", fingerprint(cfg, store))
+    store.commit()
 
 
 def _agents_md(cfg, all_topics, moved, links, searches, files_by_topic, links_by_topic) -> str:
@@ -174,13 +312,14 @@ def _agents_md(cfg, all_topics, moved, links, searches, files_by_topic, links_by
     lines = [
         "# Tidywise – entry point for agents",
         "",
-        f"> Generated automatically by `tidywise` on {datetime.now():%Y-%m-%d %H:%M}. Will be overwritten – do not edit by hand.",
+        f"{GENERATED}{datetime.now():%Y-%m-%d %H:%M}. Will be overwritten – do not edit by hand.",
         f"> Read only when the user explicitly asks. Never open or search the `{private_name}/` folder.",
         "",
         "## Finding your way around",
         f"- `{topics_name}/<topic>/_index.md` – per file: date, summary, keywords, download source. The files sit next to it.",
         f"- `{links_name}/<topic>.md` – link collection from the browser history, by month (only if turned on).",
         f"- `{days_name}/YYYY-MM-DD.md` – what was sorted, searched for and read on that day.",
+        f"- `{cfg.recent_dir.name}/` – shortcuts to the files sorted in the last {RECENT_DAYS} days (the files themselves are in `{topics_name}/`).",
         f"- `{inbox_name}/_index.md` – files with an unsure classification.",
         f'- Search: `grep -ril "<term>" {short_path(cfg.root)} --include="*.md" --exclude-dir={private_name}`,'
         " then open the hits and the original files selectively.",

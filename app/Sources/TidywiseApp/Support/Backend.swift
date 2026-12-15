@@ -19,8 +19,12 @@ enum Backend {
     /// The launcher the downloaded app writes. Its path stays the same even when the app is moved or updated.
     static let launcher = Paths.stateDir.appending(path: "bin/tidywise")
 
+    /// Tests point the app at another `tidywise` (e.g. the one in a working copy) – only together with redirected
+    /// state, so a stray variable never changes which program the real app calls.
+    private static let cliOverride: URL? = Paths.sandboxed ? Paths.env("TIDYWISE_CLI") : nil
+
     /// The `tidywise` program to call.
-    static var cli: URL { isBundled ? launcher : Paths.home.appending(path: ".local/bin/tidywise") }
+    static var cli: URL { cliOverride ?? (isBundled ? launcher : Paths.home.appending(path: ".local/bin/tidywise")) }
 
     static var installed: Bool { FileManager.default.isExecutableFile(atPath: cli.path) }
 
@@ -40,6 +44,22 @@ enum Backend {
                 && Shell.run(path, ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"]).ok
         }
     }
+
+    /// `prepare()`, but at most every ten minutes while the launcher is in place: finding Python means starting
+    /// it, and that is not something to do every few seconds for a setup that changes once a year.
+    static func prepareIfDue() -> String? {
+        prepareLock.lock()
+        defer { prepareLock.unlock() }
+        if let last = prepared, Date.now.timeIntervalSince(last.at) < 600, installed,
+           FileManager.default.isExecutableFile(atPath: last.python) {
+            return last.python
+        }
+        let python = prepare()
+        prepared = python.map { ($0, Date.now) }
+        return python
+    }
+    private static let prepareLock = NSLock()
+    nonisolated(unsafe) private static var prepared: (python: String, at: Date)?
 
     /// Downloaded app only: writes the launcher if it is missing or out of date (app moved, Python updated).
     /// Returns the chosen Python path (or nil if Python 3.12+ is missing). Synchronous – call from the background.
@@ -86,8 +106,7 @@ enum Backend {
     nonisolated(unsafe) private static var refreshedFor: String?
 
     static func serviceNeedsUpdate(python: String) -> Bool {
-        guard let sources = bundledSources,
-              ProcessInfo.processInfo.environment["TIDYWISE_STATE_DIR"] == nil,
+        guard let sources = bundledSources, !Paths.sandboxed,
               let data = try? Data(contentsOf: Paths.plist),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let env = plist["EnvironmentVariables"] as? [String: String],

@@ -15,6 +15,10 @@ clear cases on its own). No account, no cloud, and every move can be undone.
 - **The AI model downloads with one click** – in three sizes, matched to your Mac's memory.
 - **Careful by default:** folders, projects and apps are never touched; nothing moves until you confirm; every
   move can be put back.
+- **You always find it again:** the menu bar icon answers "where did that download go?" – a search over
+  everything that was sorted and the files moved most recently, one click from Finder. A `Recent/` folder holds
+  shortcuts to the last two weeks. Downloads can wait a week – or ask first – while the Desktop is tidied
+  after an hour, and *Leave here* keeps a file where it is for good.
 - **Searchable for AI assistants:** connect Claude Code, Codex, OpenCode, Cursor, Windsurf, Zed or Claude Desktop with one
   click (or anything else that speaks MCP) and ask "what did I save about …?". Read-only, and only while the app is open.
 
@@ -78,6 +82,23 @@ cd tidywise
 This builds the app, puts it in `~/Applications` and opens it. It also gives you the `tidywise` command in the
 terminal.
 
+### Updating
+
+From 0.5.0 on, Tidywise looks once a day whether there is a new version and asks you in a small window. In the
+downloaded app (Homebrew, the one-liner or the zip) **Update Now** downloads it, checks it, swaps it in and
+opens it again – settings, archive and background service stay as they are. You can also check by hand under
+*Settings → General*, or turn the check off there.
+
+By hand, depending on how you installed it:
+
+| Installed with | Update with |
+|---|---|
+| Homebrew | `brew upgrade --cask tidywise` |
+| The one-liner | run the same `curl … \| zsh` line again |
+| Built from source | `git pull && ./install.sh` in the project folder (the window shows you this command) |
+
+Versions before 0.5.0 don't look for updates yet: update them once by hand as above.
+
 ## Setup
 
 On first launch Tidywise walks you through five short steps:
@@ -103,12 +124,12 @@ Everything can be changed later under **Settings** (⌘,). Every change applies 
 
 | Section | What you set there |
 |---|---|
-| **Folders** | Which folders Tidywise looks in · the destination folder · subfolders by year or month |
+| **Folders** | Which folders Tidywise looks in · how long each one waits, or whether it asks before moving · the destination folder · subfolders by year or month |
 | **Rules** | How long a file has to sit · move automatically · how careful the AI is · how often to check · file types that are never touched |
 | **Topics** | Name, description, icon and color of each topic. The AI reads the description – the more specific, the better |
 | **AI model** | Choose and download a model · the language of summaries · a sentence about you that helps with sorting |
 | **Assistants** | Let AI assistants search the archive · connect Claude Code, Codex, OpenCode, Cursor, Windsurf, Zed or Claude Desktop |
-| **General** | Start at login · automation · browser history (Chrome, Safari, Firefox, Arc, Brave, Vivaldi, Edge) as a link collection |
+| **General** | Start at login · automation · a notification when files are moved · browser history (Chrome, Safari, Firefox, Arc, Brave, Vivaldi, Edge) as a link collection · check for updates |
 
 | | |
 |---|---|
@@ -124,6 +145,7 @@ Tidywise/                    (default: ~/Downloads/Tidywise – you choose)
 │   ├── finance/           sorted files + _index.md (date, summary, keywords, source)
 │   │   └── 2026/          only with "subfolders by year"
 │   └── travel/ …
+├── Recent/                shortcuts to everything sorted in the last 14 days, dated when it was sorted
 ├── _inbox/                unsure cases – you pick the topic under "Review"
 ├── _private/              never read, neither by Tidywise nor by an AI assistant
 ├── Links/<topic>.md       link collection from your browser history (only if turned on)
@@ -135,14 +157,21 @@ Tidywise/                    (default: ~/Downloads/Tidywise – you choose)
 
 - Only **loose files directly** in the chosen folders are moved. **Folders always stay as they are** –
   projects, unpacked ZIPs, `.app` bundles.
-- A file is only touched once it has been unchanged for a while (default: one hour).
-- Without "Move automatically", nothing happens without your click.
+- A file is only touched once it has been unchanged for a while (default: one hour). Every folder can have
+  its own waiting time – a week for Downloads, for example.
+- Without "Move automatically", nothing happens without your click. With it, single folders can still *ask
+  first*: their files are suggested, never moved on their own.
 - Every move is recorded in `~/Library/Application Support/tidywise/moves.jsonl` and can be undone
-  (in the app: file → *Put back*; in the terminal: `tidywise undo`).
+  (in the app: file → *Put back*; in the terminal: `tidywise undo`). A file you put back **stays** where it
+  was – Tidywise doesn't suggest it again. The same goes for *Leave here* on a suggestion (`tidywise keep`);
+  *Let Tidywise sort it* (`tidywise unkeep`) takes that back. A file Tidywise hasn't got to yet can be left
+  alone too: drop it on the Review page, or `tidywise keep <path>` – it is then never read either.
 - The AI is told not to write ID, account or similar numbers into summaries.
 - **Nothing leaves your Mac.** Tidywise only talks to a model server on this Mac (Ollama, or the server you
   chose) – an address on another computer is refused unless you set `allow_remote_llm = true`. It needs the
-  internet once: to download the model from ollama.com.
+  internet once: to download the model from ollama.com. Apart from that it asks GitHub once a day which
+  version is the newest – no data about you or your files goes along – and only downloads an update when you
+  click *Update Now*. *Settings → General → Check for updates* turns that off.
 - The browser history is only read if you turn it on, and only from the browsers you pick (Chrome, Safari,
   Firefox, Arc, Brave, Vivaldi, Edge) – from a copy, locally. Safari's history needs Full Disk Access; if
   macOS blocks a browser, Tidywise says so and keeps reading the others.
@@ -179,7 +208,12 @@ tidywise status                  # current state
 tidywise scan                    # classify loose files, suggestions only
 tidywise set 12 finance          # set the topic for no. 12 (also after it was moved)
 tidywise apply                   # carry out the suggestions (or: tidywise apply 3 7 9)
-tidywise undo --last 5           # put back the last 5 moves (or --all, or numbers)
+tidywise undo --last 5           # put back the last 5 moves (or --all, or numbers) – they then stay put
+tidywise find invoice downloads  # where did it go? name, content, topic or the folder it came from
+tidywise keep 12                 # leave no. 12 where it is for good (tidywise unkeep 12 takes that back)
+tidywise keep ~/Downloads/draft.pdf   # the same for a file Tidywise hasn't looked at yet
+tidywise config set ask_first "~/Downloads"   # suggest only – nothing leaves Downloads without your OK
+tidywise config set folder_min_age_minutes "~/Downloads=10080"   # Downloads waits a week (=default takes it back)
 tidywise config                  # show the settings
 tidywise config set auto_apply true
 tidywise config set watch "~/Downloads, ~/Desktop"
@@ -252,8 +286,8 @@ tidywise/                 Python: the actual work
   store.py, telemetry.py   database, measurements for the app
   default_config.toml   defaults and default topics
 app/Sources/TidywiseApp/  SwiftUI app
-  Model/                state (AppState), model catalog, Ollama
-  Support/              Backend (finds the CLI), ConfigStore (talks to it), paths, database
+  Model/                state (AppState), keeping it current (AppState+Refresh), model catalog, Ollama
+  Support/              Backend (finds the CLI), ConfigStore (talks to it), paths, database, Updater
   Views/                Home, Review, Files, Links, System
   Views/Settings/       one file per settings section
   Views/Setup/          setup – uses the same building blocks as the settings
@@ -291,7 +325,12 @@ TIDYWISE_CONFIG=/tmp/tidywise-demo/config.toml TIDYWISE_STATE_DIR=/tmp/tidywise-
 ```
 
 With the same two environment variables, the CLI and the app run against a test folder instead of your real
-files. The pictures in `docs/` were made this way.
+files. The pictures in `docs/` were made this way. Set both: with only one, test data and real data would mix,
+so the app doesn't start. An app started like that leaves the real background service alone (it runs
+`tidywise agent` itself), doesn't register itself to start at login or change an assistant's settings, calls
+the `tidywise` named in `TIDYWISE_CLI` if you set one, and
+writes what it currently shows and how often it had to read into `app-report.json` in the state folder –
+enough to check the running app without looking at the screen.
 
 **Link classification benchmark:** `scripts/bench_links.py` measures accuracy and speed, so that speed-ups
 don't quietly cost quality. The reference is your own hand-classified links (they stay local in

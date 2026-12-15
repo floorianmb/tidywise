@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import signal
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -40,8 +42,9 @@ def _check_llm(cfg) -> None:
 
 def cmd_scan(cfg, store, args):
     _check_llm(cfg)
-    rows = organize.plan(cfg, store, verbose=not args.quiet)
-    render.render(cfg, store)
+    with llm.released_after(cfg):
+        rows = organize.plan(cfg, store, verbose=not args.quiet)
+    render.render_if_changed(cfg, store)
     print_plan(cfg, rows)
     if rows:
         print("\nMove with: tidywise apply   (some: tidywise apply 3 7, change topic: tidywise set <no.> <topic>)")
@@ -66,11 +69,79 @@ def cmd_set(cfg, store, args):
 def cmd_undo(cfg, store, args):
     if not (args.last or args.ids or args.all):
         sys.exit("Please give --last N, --all or numbers.")
-    done = organize.undo(cfg, store, last=None if args.all else args.last, ids=args.ids or None)
+    done = organize.undo(cfg, store, last=None if args.all else args.last, ids=args.ids or None, keep=not args.resort)
     for src, dst in done:
         print(f"  {_short(src)}  →  {_short(dst)}")
     render.render(cfg, store)
-    print(f"{len(done)} file(s) put back.")
+    if not done:
+        # A failure, not a quiet nothing: whoever asked (the app included) must not report it as done.
+        sys.exit("Nothing put back – the file is no longer where Tidywise sorted it (moved or deleted since)."
+                 if args.ids else "Nothing put back.")
+    elif args.resort:
+        print(f"{len(done)} file(s) put back. The next run sorts them again.")
+    else:
+        print(f"{len(done)} file(s) put back. Tidywise leaves {'it' if len(done) == 1 else 'them'} there from now on.")
+
+
+def cmd_keep(cfg, store, args):
+    targets: list[int | str] = []
+    for t in args.targets:
+        number = t.isascii() and t.isdigit()
+        if number and os.path.lexists(t):  # a file here that is called like a number from the list
+            sys.exit(f"“{t}” is a number from the list and also a file in this folder. Write ./{t} for the file.")
+        targets.append(int(t) if number else t)
+    paths = organize.keep(cfg, store, targets)
+    for path in paths:
+        print(f"  {_short(path)}")
+    render.render_if_changed(cfg, store)
+    print(f"{len(paths)} file(s) stay where they are. Sort one after all: tidywise unkeep <no.>" if paths else "Nothing changed.")
+
+
+def cmd_unkeep(cfg, store, args):
+    if not (args.ids or args.all):
+        if not (rows := store.kept()):
+            print("No file is being kept where it is.")
+        for r in rows:
+            print(f"{r['id']:>4}  {_short(r['cur_path'] or r['orig_path'])}")
+        return
+    paths = organize.unkeep(cfg, store, None if args.all else args.ids)
+    for path in paths:
+        print(f"  {_short(path)}")
+    if not paths:
+        sys.exit("Nothing changed – no such file is being kept where it is. Show them: tidywise unkeep")
+    print(f"{len(paths)} file(s) can be sorted again.")
+
+
+def cmd_find(cfg, store, args):
+    """Where did it go? Search the sorted files by name, content, topic or the folder they came from."""
+    words = [w.lower() for w in args.words]
+    names = {t.slug: t.name for t in cfg.topics}
+    hits = []
+    for r in reversed(store.moved()):  # newest first
+        # The folder it came from and the folder it sits in now – without the destination's own path, or
+        # “downloads” would match every file of an archive that lives in ~/Downloads/Tidywise.
+        here = Path(r["cur_path"]).parent
+        try:
+            now_in = str(here.relative_to(cfg.topics_dir))  # “finance”, “finance/2026”
+        except ValueError:
+            now_in = "inbox" if here == cfg.inbox_dir else ""
+        hay = " ".join(str(v or "") for v in (r["name"], r["summary"], r["keywords"], r["topic"], names.get(r["topic"]),
+                                              Path(r["orig_path"]).parent.name, now_in)).lower()
+        if all(w in hay for w in words):
+            hits.append(r)
+    if not hits:
+        sys.exit(f"Nothing sorted matches “{' '.join(args.words)}”.")
+    for r in hits[:args.limit]:
+        inbox = Path(r["cur_path"]).parent == cfg.inbox_dir
+        gone = "" if Path(r["cur_path"]).exists() else "   (no longer there)"
+        print(f"{r['id']:>4}  {r['name']}")
+        print(f"{'':>6}{'inbox' if inbox else names.get(r['topic'], r['topic'])} · sorted {(r['moved_at'] or '')[:10]}"
+              f" · came from {_short(str(Path(r['orig_path']).parent))}")
+        print(f"{'':>6}{_short(r['cur_path'])}{gone}")
+    if len(hits) > args.limit:
+        print(f"… {len(hits) - args.limit} more. Narrow it down, or: tidywise find {' '.join(args.words)} --limit {len(hits)}")
+    if args.reveal:
+        subprocess.run(["/usr/bin/open", "-R", hits[0]["cur_path"]], check=False)
 
 
 def cmd_links(cfg, store, args):
@@ -78,7 +149,8 @@ def cmd_links(cfg, store, args):
         sys.exit("Reading the browser history is turned off. Turn it on: tidywise config set links_enabled true")
     _check_llm(cfg)
     errors: list[str] = []
-    new, searches = chrome.sync(cfg, store, verbose=not args.quiet, force=True, errors=errors)
+    with llm.released_after(cfg):
+        new, searches = chrome.sync(cfg, store, verbose=not args.quiet, force=True, errors=errors)
     render.render(cfg, store)
     for e in errors:
         print(f"! {e}")
@@ -93,7 +165,8 @@ def cmd_relink(cfg, store, args):
         return
     _check_llm(cfg)
     topics = None if args.all else (args.topics or [cfg.fallback])
-    n = chrome.reclassify(cfg, store, topics, verbose=not args.quiet)
+    with llm.released_after(cfg):
+        n = chrome.reclassify(cfg, store, topics, verbose=not args.quiet)
     render.render(cfg, store)
     counts = store.db.execute("SELECT topic, COUNT(*) FROM links GROUP BY topic ORDER BY 2 DESC").fetchall()
     print(f"{n} links re-sorted. Distribution:")
@@ -120,6 +193,8 @@ def cmd_status(cfg, store, args):
     moved = count("SELECT COUNT(*) FROM files WHERE status='moved'")
     print(f"Suggestions:   {planned}")
     print(f"Sorted:        {moved}")
+    if kept := count("SELECT COUNT(*) FROM files WHERE status='kept'"):
+        print(f"Staying put:   {kept}  (tidywise unkeep lists them)")
     print(f"Links:         {count('SELECT COUNT(*) FROM links')}")
     print(f"Last run:      {store.get_meta('agent_last_run', '–')}")
 
@@ -143,6 +218,18 @@ def _parse_value(key: str, value: str):
             sys.exit(f"“{key}” must be a number.")
     if isinstance(current, list):
         return [v.strip() for v in value.split(",") if v.strip()]
+    if isinstance(current, dict):  # folder = minutes: sets these folders and leaves the others as they are
+        full = lambda folder: str(Path(folder.strip()).expanduser())  # noqa: E731
+        merged = {full(k): v for k, v in current.items()}
+        try:
+            for folder, _, minutes in (pair.partition("=") for pair in value.split(",") if pair.strip()):
+                if minutes.strip().lower() == "default":
+                    merged.pop(full(folder), None)
+                else:
+                    merged[full(folder)] = float(minutes)
+        except ValueError:
+            sys.exit(f"“{key}” takes folder=minutes, for example: ~/Downloads=10080 (back to the general rule: ~/Downloads=default)")
+        return merged
     return value
 
 
@@ -159,7 +246,11 @@ def cmd_config(args) -> None:
             if len(args.rest) < 2:
                 sys.exit("Usage: tidywise config set <name> <value>   (lists with commas: watch ~/Downloads,~/Desktop)")
             key = args.rest[0]
-            config.update({key: _parse_value(key, " ".join(args.rest[1:]))})
+            cfg = config.update({key: _parse_value(key, " ".join(args.rest[1:]))})
+            if key in ("ask_first", "folder_min_age_minutes") and cfg is not None:
+                for folder in (cfg.ask_first if key == "ask_first" else cfg.folder_min_age_minutes):
+                    if folder not in cfg.watch:  # a typo would otherwise look like it worked
+                        print(f"Note: Tidywise doesn't look in {_short(str(folder))} – the rule applies once it does.")
         elif args.action == "path":
             print(CONFIG_PATH)
             return
@@ -271,20 +362,24 @@ def cmd_agent(cfg, store, args):
     if not ok:
         print(msg)
         return
-    rows = organize.plan(cfg, store, verbose=False)
-    if cfg.auto_apply and rows:
-        for src, dst in organize.apply(cfg, store):
-            print(f"  {_short(src)} → {_short(dst)}")
-    elif rows:
-        print(f"  {len(rows)} suggestions open (auto_apply = false)")
-    if cfg.links_enabled:
-        errors: list[str] = []
-        new, _ = chrome.sync(cfg, store, verbose=False, errors=errors)
-        if new:
-            print(f"  {new} new links")
-        for e in errors:  # e.g. “Safari history: [Errno 1] Operation not permitted: …” – the app looks for this
-            print(f"  {e}")
-    render.render(cfg, store)
+    with llm.released_after(cfg):  # a run that loaded the model gives the memory back right away
+        rows = organize.plan(cfg, store, verbose=False)
+        if cfg.auto_apply and rows:
+            # automatic: folders that ask first keep their files, and a file touched again waits until it is quiet
+            for src, dst in organize.apply(cfg, store, automatic=True):
+                print(f"  {_short(src)} → {_short(dst)}")
+            if asking := sum(Path(r["orig_path"]).parent in cfg.ask_first for r in store.planned()):
+                print(f"  {asking} suggestions wait for your OK (their folder asks first)")
+        elif rows:
+            print(f"  {len(rows)} suggestions open (auto_apply = false)")
+        if cfg.links_enabled:
+            errors: list[str] = []
+            new, _ = chrome.sync(cfg, store, verbose=False, errors=errors)
+            if new:
+                print(f"  {new} new links")
+            for e in errors:  # e.g. “Safari history: [Errno 1] Operation not permitted: …” – the app looks for this
+                print(f"  {e}")
+    render.render_if_changed(cfg, store)  # most runs find nothing new – then nothing is rewritten either
     store.set_meta("agent_last_run", datetime.now().isoformat(timespec="seconds"))
     store.commit()
 
@@ -303,6 +398,17 @@ def main(argv=None) -> None:
     p.add_argument("ids", nargs="*", type=int)
     p.add_argument("--last", type=int)
     p.add_argument("--all", action="store_true")
+    p.add_argument("--resort", action="store_true",
+                   help="let the next run sort them again (without this, files you put back stay where they are)")
+    p = sub.add_parser("keep", help="leave files where they are – never suggest or move them again")
+    p.add_argument("targets", nargs="+", metavar="no-or-path", help="a number from the list, or the path of a file")
+    p = sub.add_parser("unkeep", help="let Tidywise sort kept files again (without numbers: list them)")
+    p.add_argument("ids", nargs="*", type=int)
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("find", help="where did it go? search sorted files by name, content, topic or old folder")
+    p.add_argument("words", nargs="+")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--reveal", action="store_true", help="show the best match in Finder")
     p = sub.add_parser("links", help="read the browser history now")
     p.add_argument("-q", "--quiet", action="store_true")
     p = sub.add_parser("relink", help="clean links and re-sort them (default: only the catch-all topic)")
@@ -342,7 +448,7 @@ def main(argv=None) -> None:
     cfg = load()
     cfg.ensure_dirs()
     store = Store(cfg.db_path)
-    lock = run_lock(cfg, wait=True) if args.cmd in ("scan", "apply", "links", "relink", "set", "undo") else None
+    lock = run_lock(cfg, wait=True) if args.cmd in ("scan", "apply", "links", "relink", "set", "undo", "keep", "unkeep") else None
     try:
         _dispatch(args, cfg, store)
     finally:
@@ -357,6 +463,7 @@ def _on_sigterm(signum, frame) -> None:
 def _dispatch(args, cfg, store) -> None:
     {
         "scan": cmd_scan, "apply": cmd_apply, "set": cmd_set, "undo": cmd_undo, "links": cmd_links,
+        "keep": cmd_keep, "unkeep": cmd_unkeep, "find": cmd_find,
         "render": cmd_render, "status": cmd_status, "agent": cmd_agent, "relink": cmd_relink,
     }[args.cmd](cfg, store, args)
 

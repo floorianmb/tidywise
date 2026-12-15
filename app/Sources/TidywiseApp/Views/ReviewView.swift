@@ -3,6 +3,7 @@ import SwiftUI
 /// Everything that needs a decision: confirm suggestions, assign what's uncertain.
 struct ReviewView: View {
     @Environment(AppState.self) private var state
+    @ViewState private var dropping = false
 
     var body: some View {
         PageScroll("Review", subtitle: subtitle) {
@@ -44,12 +45,43 @@ struct ReviewView: View {
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
             }
+
+            if state.kept.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "pin")
+                    Text("Should a file stay where it is? Drop it here, or")
+                    Button("choose it") { state.chooseFilesToKeep() }.buttonStyle(.link)
+                    Text("– Tidywise then never moves or reads it.")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            } else {
+                KeptSection()
+            }
+        }
+        // A file dragged in from Finder stays where it is – also one Tidywise hasn't got to yet.
+        .dropDestination(for: URL.self) { urls, _ in
+            state.keepFiles(at: urls.filter(\.isFileURL).map(\.path))
+            return true
+        } isTargeted: { dropping = $0 }
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(DS.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .background(RoundedRectangle(cornerRadius: 14).fill(DS.accent.opacity(0.08)))
+                    .overlay { Label("Drop to leave it where it is", systemImage: "pin.fill").font(.title3.weight(.semibold)).foregroundStyle(DS.accent) }
+                    .padding(12)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
     private var subtitle: String {
         if state.config.autoApply {
-            return "Tidywise moves clear cases on its own. Only what's still open or unclear ends up here."
+            let asking = state.config.askFirstNames
+            return "Tidywise moves files on its own once they have waited long enough. Here you see what it is about to move"
+                + (asking.isEmpty ? " and what it wasn't sure about." : ", what it wasn't sure about – and everything from \(asking), which \(asking.contains(" and ") ? "ask" : "asks") first.")
         }
         return "Tidywise suggests where a file belongs – nothing is moved until you agree."
     }
@@ -93,13 +125,26 @@ struct SuggestionCard: View {
                         TagChip(text: "Idea for a new topic: \(idea)")
                     }
                 }
+                if state.config.autoApply {  // what happens if nobody clicks
+                    Label(state.config.asksFirst((file.origPath as NSString).deletingLastPathComponent)
+                            ? "Waits for your OK – \(file.originName) asks first"
+                            : "Moves on its own soon – unless you leave it here",
+                          systemImage: state.config.asksFirst((file.origPath as NSString).deletingLastPathComponent) ? "hand.raised" : "clock.arrow.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 12)
-            Button(goesToInbox ? "To inbox" : "Move") { state.apply([file.id]) }
-                .controlSize(.large)
-                .disabled(state.runningCommand != nil)
-                .help(goesToInbox ? "The AI is unsure – the file goes to the inbox until you choose a topic"
-                                  : "Move to “\(state.config.topicName(file.topic))”")
+            HStack(spacing: 8) {
+                Button("Leave here") { state.keep(file) }
+                    .help("Keep it in \(file.originName). Tidywise won't suggest it again – you can take that back further down this page.")
+                Button(goesToInbox ? "To inbox" : "Move") { state.apply([file.id]) }
+                    .buttonStyle(.borderedProminent)
+                    .help(goesToInbox ? "The AI is unsure – the file goes to the inbox until you choose a topic"
+                                      : "Move to “\(state.config.topicName(file.topic))”")
+            }
+            .controlSize(.large)
+            .disabled(state.runningCommand != nil)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
@@ -123,13 +168,56 @@ struct InboxCard: View {
                 }
             }
             Spacer(minLength: 12)
-            Button { state.reveal(file) } label: { Image(systemName: "magnifyingglass") }
+            Button { state.reveal(file) } label: { Image(systemName: "folder") }
                 .help("Show in Finder")
+                .accessibilityLabel("Show \(file.name) in Finder")
             TopicMenu(file: file) { Text("Choose topic") }
                 .fixedSize()
         }
         .controlSize(.large)
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+}
+
+/// Files the person wants left alone – listed so that the decision is visible and can be taken back.
+struct KeptSection: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        Collapsible(state.kept.count == 1 ? "1 file stays where it is" : "\(state.kept.count) files stay where they are",
+                    detail: "Files you left here, put back or dropped onto this page. Tidywise doesn't move, read or suggest them.",
+                    systemImage: "pin", startsOpen: Snapshot.directory != nil || state.kept.count <= 3) {
+            VStack(spacing: 2) {
+                ForEach(state.kept) { f in
+                    HStack(spacing: 11) {
+                        FileIconView(ext: f.ext, size: 28)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(f.name).lineLimit(1).truncationMode(.middle)
+                            Text("in \(f.originName)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 12)
+                        Button { state.reveal(f) } label: { Image(systemName: "folder") }
+                            .buttonStyle(.borderless)
+                            .help("Show in Finder")
+                            .accessibilityLabel("Show \(f.name) in Finder")
+                        Button("Let Tidywise sort it") { state.unkeep(f) }
+                            .controlSize(.small)
+                            .disabled(state.runningCommand != nil)
+                            .help(f.topic == nil ? "Let Tidywise look at it on its next check"
+                                                 : "Make it a suggestion again – Tidywise remembers where it wanted to put it")
+                    }
+                    .hoverHighlight()
+                }
+                HStack(spacing: 4) {
+                    Button { state.chooseFilesToKeep() } label: { Label("Add a file …", systemImage: "plus") }
+                        .buttonStyle(.borderless)
+                        .disabled(state.runningCommand != nil)
+                    Text("or drop one anywhere on this page").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.top, 6)
+            }
+        }
     }
 }

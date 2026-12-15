@@ -22,8 +22,10 @@ sys.path.insert(0, str(REPO))
 from tidywise import config, telemetry  # noqa: E402
 from tidywise.store import Store  # noqa: E402
 
+KEPT = "kept"
+
 FILES = [
-    # (name, topic, summary, keywords, confidence, folder, sorted … hours ago | None = suggestion)
+    # (name, topic, summary, keywords, confidence, folder, sorted … hours ago | None = suggestion | KEPT = stays put)
     ("Invoice_City_Utilities_2026-10.pdf", "finance", "Electricity bill from City Utilities for October 2026 with instalment and meter reading.", "electricity, invoice, utilities, instalment", 0.95, "Downloads", 3),
     ("Bank_statement_September.pdf", "finance", "Statement of the current account for September 2026.", "bank statement, current account, bank", 0.93, "Downloads", 30),
     ("Lease_Linden_Street.pdf", "personal-documents", "Signed lease for the flat on Linden Street.", "lease, flat, landlord", 0.91, "Documents", 50),
@@ -46,6 +48,9 @@ FILES = [
     ("Seminar_schedule_winter.pdf", "study", "Schedule of the seminar in the winter semester 2026/27.", "seminar, dates, winter semester", 0.9, "Downloads", None),
     ("Flight_LIS_boarding_pass.pdf", "travel", "Boarding pass for the flight to Lisbon.", "flight, boarding pass, Lisbon", 0.96, "Desktop", None),
     ("notes.txt", "other", "Short, unsorted notes without a clear topic.", "notes", 0.4, "Desktop", None),
+    # “Leave here”: these stay in their folder and are not suggested again
+    ("Tax_return_2025_working_copy.pdf", "finance", "Working copy of the 2025 tax return, half filled in.", "tax return, 2025, draft", 0.9, "Downloads", KEPT),
+    ("Packing_list_Lisbon.txt", "travel", "Packing list for the trip to Lisbon.", "packing list, Lisbon", 0.88, "Desktop", KEPT),
 ]
 
 LINKS = [
@@ -81,6 +86,7 @@ def main() -> None:
     raw = config.to_dict(config.load(config.DEFAULT_CONFIG))
     raw["root"] = "~/Tidywise"  # a destination that doesn't exist yet, so the demo shows a fresh install
     raw["links_enabled"] = True
+    raw["folder_min_age_minutes"] = {str(home / "Downloads"): 7 * 24 * 60}  # Downloads waits a week, the rest an hour
     cfg = config.save(raw, base / "config.toml")
     cfg = dataclasses.replace(cfg, state_dir=state)
 
@@ -93,9 +99,11 @@ def main() -> None:
             orig_path=str(orig), name=name, ext=Path(name).suffix.lower(), size=random.randint(40_000, 4_000_000),
             mtime=(now - timedelta(days=random.randint(1, 60))).timestamp(), topic=topic, new_topic=None, summary=summary,
             keywords=keywords.split(", "), source_url=None, confidence=conf,
-            classified_at=(now - timedelta(hours=(hours or 0) + 1)).isoformat(timespec="seconds"),
+            classified_at=(now - timedelta(hours=(hours if isinstance(hours, int) else 0) + 1)).isoformat(timespec="seconds"),
         )
-        if hours is not None:
+        if hours == KEPT:
+            store.update_file(file_id, cur_path=str(orig), status="kept")
+        elif hours is not None:
             dest = (cfg.topics_dir / topic if conf >= cfg.min_confidence else cfg.inbox_dir) / name
             store.update_file(file_id, cur_path=str(dest), status="moved",
                               moved_at=(now - timedelta(hours=hours)).isoformat(timespec="seconds"))

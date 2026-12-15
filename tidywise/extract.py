@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import os
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import zipfile
 from datetime import datetime
@@ -25,13 +28,43 @@ def _run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
 
+def xattr(p: Path | str, name: str) -> bytes | None:
+    """An extended attribute of a file, read directly (no `xattr` program per file). None if it has none."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = _libc()
+        path, key = os.fsencode(p), name.encode()
+        size = libc.getxattr(path, key, None, 0, 0, 0)
+        if size <= 0:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = libc.getxattr(path, key, buf, size, 0, 0)
+        return buf.raw[:got] if got > 0 else None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+_LIBC = None
+
+
+def _libc():
+    global _LIBC
+    if _LIBC is None:
+        lib = ctypes.CDLL(None, use_errno=True)
+        lib.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                                 ctypes.c_uint32, ctypes.c_int]
+        lib.getxattr.restype = ctypes.c_ssize_t
+        _LIBC = lib
+    return _LIBC
+
+
 def where_froms(p: Path) -> list[str]:
     """macOS stores the source URL(s) of a download as an extended attribute."""
+    data = xattr(p, "com.apple.metadata:kMDItemWhereFroms")
+    if not data:
+        return []
     try:
-        r = _run(["xattr", "-px", "com.apple.metadata:kMDItemWhereFroms", str(p)], timeout=5)
-        if r.returncode != 0:
-            return []
-        data = bytes.fromhex(r.stdout.decode().replace("\n", "").replace(" ", ""))
         val = plistlib.loads(data)
         return [str(v) for v in val if v] if isinstance(val, list) else []
     except Exception:  # noqa: BLE001

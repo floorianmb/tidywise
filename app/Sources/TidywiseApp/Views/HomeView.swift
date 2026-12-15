@@ -18,8 +18,8 @@ struct HomeView: View {
                 IntroCard(interval: state.intervalText, folders: state.config.watchNames) { withAnimation(.snappy) { introDismissed = true } }
             }
             stats
-            TopicsSection()
             RecentSection()
+            TopicsSection()
         })
     }
 
@@ -357,9 +357,12 @@ struct RecentSection: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
-        let recent = state.moved.sorted { ($0.movedAt ?? .distantPast) > ($1.movedAt ?? .distantPast) }.prefix(5)
+        let recent = state.movedByDate.prefix(5)
         if !recent.isEmpty {
             SectionHeader("Recently sorted") {
+                Button("Recent folder") { state.openRecentFolder() }
+                    .buttonStyle(.link)
+                    .help("A folder with shortcuts to everything sorted in the last two weeks (⇧⌘R)")
                 Button("All files") { state.showFiles(topic: nil) }.buttonStyle(.link)
             }
             VStack(spacing: 2) {
@@ -372,6 +375,8 @@ struct RecentSection: View {
                                 Text(f.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer(minLength: 12)
+                            Label(f.originName, systemImage: "folder").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Image(systemName: "arrow.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                             TopicPill(slug: f.isInInbox ? "_inbox" : f.topic,
                                       name: f.isInInbox ? "Inbox" : state.config.topicName(f.topic))
                             Text(Format.shortRelative(f.movedAt))
@@ -382,6 +387,12 @@ struct RecentSection: View {
                         .hoverHighlight()
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Open") { state.open(f) }
+                        Button("Show in Finder") { state.reveal(f) }
+                        Divider()
+                        Button("Put back in \(f.originName)") { state.undo(f) }.disabled(state.runningCommand != nil)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)

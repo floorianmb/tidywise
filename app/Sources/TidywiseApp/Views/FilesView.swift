@@ -3,7 +3,6 @@ import SwiftUI
 /// The library: files on the left (filtered by topic), everything about the selected file on the right.
 struct FilesView: View {
     @Environment(AppState.self) private var state
-    @ViewState private var search = ""
 
     private struct Group: Identifiable {
         let slug: String
@@ -14,10 +13,8 @@ struct FilesView: View {
 
     /// All sorted files that match the search – grouped by topic, inbox first.
     private var allGroups: [Group] {
-        let matching = state.moved.filter { f in
-            search.isEmpty || [f.name, f.summary, f.keywords].contains { $0.localizedCaseInsensitiveContains(search) }
-        }
-        .sorted { ($0.movedAt ?? .distantPast) > ($1.movedAt ?? .distantPast) }
+        // The same search as in the menu bar: name, content, topic – and the folder a file used to be in.
+        let matching = isSearching ? state.find(search, sortedOnly: true) : state.movedByDate
         var result: [Group] = []
         let inbox = matching.filter(\.isInInbox)
         if !inbox.isEmpty { result.append(Group(slug: "_inbox", name: "Inbox", files: inbox)) }
@@ -36,13 +33,17 @@ struct FilesView: View {
         return result
     }
 
+    private var search: String { state.fileSearch }
+    private var isSearching: Bool { !search.trimmingCharacters(in: .whitespaces).isEmpty }
+
     var body: some View {
+        @Bindable var state = state
         let all = allGroups
         let groups = state.fileTopic == nil ? all : all.filter { $0.slug == state.fileTopic }
         let total = all.reduce(0) { $0 + $1.files.count }
 
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader("Files", subtitle: "Everything Tidywise has sorted. Select a file to see what it's about.")
+            PageHeader("Files", subtitle: "Everything Tidywise has sorted. Search by name, topic or the folder a file used to be in.")
                 .padding(.horizontal, DS.pagePadding)
                 .padding(.top, DS.pagePadding)
 
@@ -60,7 +61,7 @@ struct FilesView: View {
         }
         .pageFill()
         .background(DS.page)
-        .searchable(text: $search, prompt: "Name, content or keyword")
+        .searchable(text: $state.fileSearch, prompt: "Name, topic or the folder it was in")
     }
 
     private func list(_ groups: [Group]) -> some View {
@@ -72,6 +73,9 @@ struct FilesView: View {
                             .contextMenu {
                                 Button("Open") { state.open(f) }
                                 Button("Show in Finder") { state.reveal(f) }
+                                Button("Copy path") { state.copyToClipboard(f.currentURL.path) }
+                                Divider()
+                                Button("Put back in \(f.originName)") { state.undo(f) }.disabled(state.runningCommand != nil)
                             }
                     }
                 } header: {
@@ -92,12 +96,12 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .overlay {
             if groups.isEmpty {
-                if search.isEmpty {
+                if !isSearching {
                     EmptyState(symbol: "folder", color: .gray, title: "No files yet",
                                text: "As soon as Tidywise has sorted something, you'll find it here.")
                 } else {
                     EmptyState(symbol: "magnifyingglass", color: .gray, title: "No results",
-                               text: "Nothing found for “\(search)”.")
+                               text: "Nothing sorted matches “\(search)”. Still in its old folder? Suggestions are under “Review”.")
                 }
             }
         }
@@ -143,7 +147,13 @@ struct FileRow: View {
                 Text(file.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 6)
-            Text(Format.shortRelative(file.movedAt)).font(.caption).foregroundStyle(.tertiary)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(Format.shortRelative(file.movedAt))
+                Text("from \(file.originName)")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
         .padding(.vertical, 4)
     }
@@ -212,26 +222,28 @@ struct FileDetail: View {
         }
     }
 
+    /// Two rows, so nothing is cut off in the narrow pane: look at it – or change where it is.
     private var actions: some View {
-        HStack(spacing: 8) {
-            Button { state.open(file) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
-                .buttonStyle(.borderedProminent)
-            Button { state.reveal(file) } label: { Label("In Finder", systemImage: "folder") }
-            Menu {
-                Section("Change topic") {
-                    ForEach(state.config.topics) { t in
-                        Button { state.setTopic(file, t.slug) } label: { Label(t.name, systemImage: TopicStyle.of(t.slug).symbol) }
-                            .disabled(t.slug == file.topic && !file.isInInbox)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { state.open(file) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+                    .buttonStyle(.borderedProminent)
+                Button { state.reveal(file) } label: { Label("Show in Finder", systemImage: "folder") }
+            }
+            HStack(spacing: 8) {
+                Menu {
+                    Section("Change topic") {
+                        ForEach(state.config.topics) { t in
+                            Button { state.setTopic(file, t.slug) } label: { Label(t.name, systemImage: TopicStyle.of(t.slug).symbol) }
+                                .disabled(t.slug == file.topic && !file.isInInbox)
+                        }
                     }
-                }
-                Section {
-                    Button { state.undo(file) } label: {
-                        Label("Put back in \(Paths.folderName(of: file.origPath))", systemImage: "arrow.uturn.backward")
-                    }
-                }
-            } label: { Label("Change", systemImage: "arrow.triangle.swap") }
-                .fixedSize()
-                .help("Choose a different topic or put the file back")
+                } label: { Label("Change topic", systemImage: "arrow.triangle.swap") }
+                    .fixedSize()
+                    .help("Choose a different topic")
+                Button { state.undo(file) } label: { Label("Put back in \(file.originName)", systemImage: "arrow.uturn.backward") }
+                    .help("Move it back to \(file.originName). Tidywise then leaves it there.")
+            }
         }
         .disabled(state.runningCommand != nil)
     }

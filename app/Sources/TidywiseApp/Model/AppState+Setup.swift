@@ -70,8 +70,15 @@ extension AppState {
 
     // MARK: Background service
 
+    /// With test or demo data there is no service of its own – and the real one must not be replaced.
+    private var serviceIsOffLimits: Bool {
+        guard Paths.sandboxed else { return false }
+        result = CommandResult(title: "Automation", output: "Test data: the background service of your real Tidywise is left alone.", failed: false)
+        return true
+    }
+
     func installService() {
-        guard runningCommand == nil else { return }
+        guard runningCommand == nil, !serviceIsOffLimits else { return }
         runningCommand = "Set up automation"
         Task {
             let r = await Shell.runAsync(Paths.cli.path, ["service", "install"])
@@ -84,7 +91,7 @@ extension AppState {
     }
 
     func removeService() {
-        guard runningCommand == nil else { return }
+        guard runningCommand == nil, !serviceIsOffLimits else { return }
         runningCommand = "Remove automation"
         Task {
             _ = await Shell.runAsync(Paths.cli.path, ["service", "uninstall"])
@@ -218,6 +225,10 @@ extension AppState {
 
     private func changeAssistant(_ client: AssistantsStatus.Client, action: String, busy: String, done: String) {
         guard assistantBusy == nil else { return }
+        guard !Paths.sandboxed else {  // it would write this test copy into the assistant's real settings
+            result = CommandResult(title: client.title, output: "Not with test data: this changes the real settings of \(client.title).", failed: true)
+            return
+        }
         assistantBusy = client.id
         Task {
             let r = await Shell.runAsync(Paths.cli.path, ["mcp", action, client.id, "--as-json"])
@@ -261,7 +272,9 @@ extension AppState {
             setupRequested = false
             page = .home
             Task {
-                if automation, !service.loaded {
+                if Paths.sandboxed {
+                    // Test data: there is no service of its own, and the real one must not be touched.
+                } else if automation, !service.loaded {
                     let r = await Shell.runAsync(Paths.cli.path, ["service", "install"])
                     if !r.ok {
                         result = CommandResult(title: "Set up automation",

@@ -44,7 +44,9 @@ struct WatchFoldersEditor: View {
                 }
             }
 
-            Label("Tidywise only touches loose files directly in these folders. Subfolders, projects and apps always stay as they are.",
+            Label("Tidywise only touches loose files directly in these folders. Subfolders, projects and apps always stay as they are. "
+                  + "The hourglass sets how long files in a folder are left alone – give Downloads a week if you expect to find things there"
+                  + (config.autoApply ? ", or have it ask you first." : "."),
                   systemImage: "hand.raised.fill")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -67,12 +69,56 @@ struct WatchFoldersEditor: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 12)
+            waitMenu(path)
             Button { config.watch.removeAll { $0 == path } } label: { Image(systemName: "minus.circle") }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Stop looking in “\(Paths.folderName(ofFolder: path))”")
         }
         .hoverHighlight()
+    }
+
+    /// How long files in this one folder are left alone – e.g. a week in Downloads, where you still expect them.
+    private func waitMenu(_ path: String) -> some View {
+        let own = config.folderMinAge?[path]
+        let asks = config.asksFirst(path)
+        let wait = WaitChoice.title(minutes: own ?? config.minAgeMinutes)
+        return Menu {
+            Button { setWait(path, nil) } label: { choice("Like everywhere: \(WaitChoice.title(minutes: config.minAgeMinutes).lowercased())", own == nil) }
+            Divider()
+            ForEach(WaitChoice.all, id: \.minutes) { option in
+                Button { setWait(path, option.minutes) } label: { choice(option.title, own == option.minutes) }
+            }
+            if config.autoApply {  // without “Move automatically” every folder asks first anyway
+                Divider()
+                Button { toggleAskFirst(path) } label: { choice("Ask me before moving anything from here (suggest only)", asks) }
+            }
+        } label: {
+            Label(asks ? "Asks before moving" : own == nil ? "\(wait) (default)" : wait,
+                  systemImage: asks ? "questionmark.bubble.fill" : own == nil ? "hourglass" : "hourglass.tophalf.filled")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.bordered)
+        .tint(own == nil && !asks ? nil : DS.accent)  // a folder with a rule of its own stands out
+        .fixedSize()
+        .help(asks ? "Files from “\(Paths.folderName(ofFolder: path))” are suggested once they have been unchanged for \(wait.replacingOccurrences(of: "After ", with: "").lowercased()) – and only move when you say so."
+                   : "When Tidywise sorts files from “\(Paths.folderName(ofFolder: path))”. A file stays put until it has been unchanged for this long.")
+    }
+
+    @ViewBuilder private func choice(_ title: String, _ selected: Bool) -> some View {
+        if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
+    }
+
+    private func toggleAskFirst(_ path: String) {
+        var folders = config.askFirst ?? []
+        if folders.contains(path) { folders.removeAll { $0 == path } } else { folders.append(path) }
+        config.askFirst = folders
+    }
+
+    private func setWait(_ path: String, _ minutes: Double?) {
+        var ages = config.folderMinAge ?? [:]
+        ages[path] = minutes
+        config.folderMinAge = ages
     }
 
     private func add() {
@@ -191,6 +237,8 @@ struct StructurePreview: View {
         if config.topics.count > 2 {
             out.append(Line(depth: 2, symbol: "ellipsis", name: "\(config.topics.count - 2) more topics", dimmed: true))
         }
+        out.append(Line(depth: 1, symbol: "clock.arrow.circlepath", name: config.folderName("recent", default: "Recent"),
+                        note: "shortcuts to everything sorted in the last two weeks", tint: DS.accent))
         out.append(Line(depth: 1, symbol: "questionmark.folder.fill", name: "_inbox", note: "unsure cases wait here for you", tint: .orange))
         out.append(Line(depth: 1, symbol: "lock.fill", name: config.folderName("private", default: "_private"), note: "nobody reads this – neither Tidywise nor an AI assistant"))
         if config.linksEnabled {

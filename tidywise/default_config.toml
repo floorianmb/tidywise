@@ -1,7 +1,7 @@
 # Defaults for Tidywise. Your own settings live in ~/.config/tidywise/config.toml
 # and are created during setup in the app (or with `tidywise config init`).
 
-# Where files are sorted to. Topics/, Links/, Days/, _inbox/ and AGENTS.md are created here.
+# Where files are sorted to. Topics/, Recent/, Links/, Days/, _inbox/ and AGENTS.md are created here.
 root = "~/Downloads/Tidywise"
 
 # Where Tidywise looks. Only loose files directly in these folders – subfolders are never touched.
@@ -9,8 +9,13 @@ watch = ["~/Downloads", "~/Documents", "~/Desktop"]
 
 # Leave a file alone until it has been unchanged for this many minutes.
 min_age_minutes = 60
+# Folders that wait longer or shorter than that, in minutes – e.g. { "~/Downloads" = 10080 } for a week.
+folder_min_age_minutes = {}
 # false: suggestions only, you confirm. true: confident cases are moved automatically.
 auto_apply = false
+# Folders that always ask first: their files are suggested, but even with auto_apply nothing leaves them
+# without your OK – e.g. ["~/Downloads"].
+ask_first = []
 # Below this confidence (0–1) a file goes to _inbox/ instead of a topic.
 min_confidence = 0.6
 # Subfolders inside a topic: "none", "year" or "month".
