@@ -77,8 +77,55 @@ def _available_openai(cfg: Config) -> tuple[bool, str]:
     return True, "ok"
 
 
+# --- Giving the memory back ------------------------------------------------------------------------
+# Ollama keeps a model in memory for a few minutes after the last request. A background run that found
+# three files would hold several gigabytes for five more minutes – so a run that loaded the model itself
+# unloads it again as soon as it is done. A model someone else had already loaded is left alone.
+
+calls_made = 0  # requests to the model in this process
+
+
+def is_loaded(cfg: Config) -> bool | None:
+    """Is the model in memory right now? None if that can't be told (other servers manage memory themselves)."""
+    if cfg.llm_backend != "ollama":
+        return None
+    try:
+        names = [m.get("name", "") for m in _request(cfg, "/api/ps", None, 3).get("models", [])]
+    except (LLMError, AttributeError, TypeError):
+        return None
+    return bool({cfg.model, cfg.model + ":latest"} & set(names))
+
+
+def unload(cfg: Config) -> None:
+    """Ask Ollama to drop the model from memory now. Best effort."""
+    if cfg.llm_backend != "ollama":
+        return
+    try:
+        _request(cfg, "/api/generate", {"model": cfg.model, "keep_alive": 0}, 10)
+    except LLMError:
+        pass
+
+
+class released_after:
+    """`with llm.released_after(cfg): …` – unload the model afterwards if this run was what loaded it."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def __enter__(self):
+        self.was_loaded = is_loaded(self.cfg)
+        self.calls_before = calls_made
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.was_loaded is False and calls_made > self.calls_before:
+            unload(self.cfg)
+
+
 def chat_json(cfg: Config, system: str, user: str, schema: dict, images: list[str] | None = None,
               timeout: float = 300, kind: str = "", label: str = "") -> dict:
+    global calls_made
+    calls_made += 1
     try:
         if cfg.llm_backend == "ollama":
             data = _chat(cfg, system, user, schema, images, timeout)

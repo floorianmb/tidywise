@@ -81,6 +81,11 @@ struct GeneralSettings: View {
                     Button("Set up") { state.installService() }.buttonStyle(.borderedProminent).disabled(state.runningCommand != nil)
                 }
             }
+            Divider()
+            SettingToggle(symbol: "bell.badge", title: "Tell me when files are moved",
+                          on: "On: when Tidywise moves files on its own, a notification says which and where to – with “Show in Finder” and “Put back”.",
+                          off: "Off: Tidywise sorts quietly. The number next to the menu bar icon still counts what's new.",
+                          isOn: Binding(get: { state.notifyMoves }, set: { state.setNotifyMoves($0) }))
         }
 
         SettingsCard {
@@ -105,6 +110,8 @@ struct GeneralSettings: View {
         }
         .onAppear { chromeProfile = config.chromeProfile }
         .onDisappear(perform: commitProfile)
+
+        UpdateSettings()
 
         SettingsCard {
             SettingRow("sparkles.rectangle.stack", "Setup",
@@ -153,5 +160,44 @@ struct GeneralSettings: View {
     private func commitProfile() {
         let value = chromeProfile.trimmingCharacters(in: .whitespaces)
         if !value.isEmpty, value != config.chromeProfile { config.chromeProfile = value }
+    }
+}
+
+/// Version, “Check now” and the switch for the daily look at GitHub.
+struct UpdateSettings: View {
+    @Bindable private var updater = Updater.shared
+
+    var body: some View {
+        SettingsCard {
+            SettingToggle(symbol: "arrow.down.app", title: "Check for updates",
+                          on: "On: once a day Tidywise asks GitHub which version is the newest – nothing about you or your files is sent – and tells you when there is a new one.",
+                          off: "Off: Tidywise never looks for a new version. You can still check here.",
+                          isOn: $updater.enabled)
+            Divider()
+            SettingRow("info.circle", "Version \(Updater.currentVersion)", status) {
+                if let release = updater.available {
+                    Button("Update to \(release.version) …") { updater.present() }.buttonStyle(.borderedProminent)
+                } else {
+                    Button("Check Now") { Task { await updater.check(manual: true) } }
+                        .disabled(busy)
+                }
+            }
+        }
+    }
+
+    private var busy: Bool { [.checking, .downloading, .installing].contains(updater.phase) }
+
+    private var status: String {
+        switch updater.phase {
+        case .checking: return "Asking GitHub …"
+        case .downloading: return "Downloading the new version …"
+        case .installing: return "Installing – Tidywise opens again in a moment."
+        case .failed(let message): return message
+        case .upToDate: return "This is the newest version."
+        case .idle:
+            if let release = updater.available { return "Tidywise \(release.version) is available." }
+            guard let last = updater.lastChecked else { return "Not checked yet." }
+            return "Last checked \(last.formatted(.relative(presentation: .named)))."
+        }
     }
 }

@@ -7,7 +7,16 @@ enum Paths {
     static let database = stateDir.appending(path: "tidywise.sqlite")
     static let status = stateDir.appending(path: "status.json")
     static let config = env("TIDYWISE_CONFIG") ?? home.appending(path: ".config/tidywise/config.toml")
-    static let log = home.appending(path: "Library/Logs/tidywise/agent.log")
+    /// State and settings are redirected (tests, demo data). Then the app leaves the real background service
+    /// alone: it never starts, stops or reinstalls it, and runs `tidywise agent` itself instead.
+    static let sandboxed = env("TIDYWISE_STATE_DIR") != nil && env("TIDYWISE_CONFIG") != nil
+    /// Only one of the two is redirected: the other half would be the real one – test runs on the real
+    /// folders, or test files among the real state. The app doesn't start like that.
+    static var halfRedirected: String? {
+        guard (env("TIDYWISE_STATE_DIR") != nil) != (env("TIDYWISE_CONFIG") != nil) else { return nil }
+        return "Tidywise: set both TIDYWISE_CONFIG and TIDYWISE_STATE_DIR, or neither. With only one, test data and real data would mix."
+    }
+    static let log = sandboxed ? stateDir.appending(path: "agent.log") : home.appending(path: "Library/Logs/tidywise/agent.log")
     /// The `tidywise` program (see `Backend` for where it lives).
     static var cli: URL { Backend.cli }
     /// The app writes its process id here while it is open – the MCP server only answers while it exists.
@@ -15,7 +24,7 @@ enum Paths {
     static let serviceLabel = "local.tidywise.agent"
     static let plist = home.appending(path: "Library/LaunchAgents/\(serviceLabel).plist")
 
-    private static func env(_ key: String) -> URL? {
+    static func env(_ key: String) -> URL? {
         guard let value = ProcessInfo.processInfo.environment[key], !value.isEmpty else { return nil }
         return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
     }
@@ -29,6 +38,17 @@ enum Paths {
         case home.path: return "Home folder"
         default: return FileManager.default.displayName(atPath: path)
         }
+    }
+
+    /// One folder, however it is written: capitals on a disk that ignores them, /tmp and /private/tmp, a link.
+    static func isSameFolder(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        func identity(_ path: String) -> NSObjectProtocol? {
+            (try? URL(fileURLWithPath: path).resolvingSymlinksInPath().resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+                .fileResourceIdentifier as? NSObjectProtocol
+        }
+        guard let x = identity(a), let y = identity(b) else { return false }
+        return x.isEqual(y)
     }
 
     /// A file's folder as it is named in Finder.

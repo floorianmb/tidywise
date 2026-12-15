@@ -11,13 +11,28 @@ enum Snapshot {
         return URL(fileURLWithPath: args[i + 1])
     }()
 
+    /// Ends the run and leaves the app's settings as it found them: the pictures resize the window, and macOS
+    /// would otherwise remember that size (and where the sidebar ended) for the next real start.
+    private static func finish(_ settings: [String: Any]?) -> Never {
+        if let domain = Bundle.main.bundleIdentifier {
+            if let settings {
+                UserDefaults.standard.setPersistentDomain(settings, forName: domain)
+            } else {
+                UserDefaults.standard.removePersistentDomain(forName: domain)
+            }
+            UserDefaults.standard.synchronize()
+        }
+        exit(0)
+    }
+
     static func run(_ state: AppState) {
         guard let directory else { return }
+        let settings = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
         Task { @MainActor in
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             await state.refreshAll()
             guard let window = NSApp.windows.first(where: { $0.contentView != nil && $0.styleMask.contains(.titled) }) else {
-                NSApp.terminate(nil)
+                finish(settings)
                 return
             }
             let real = (state.files, state.activity, state.ollamaUp, state.service)
@@ -27,8 +42,13 @@ enum Snapshot {
             let args = Set(CommandLine.arguments.dropFirst())
             let only = Page.allCases.filter { args.contains($0.rawValue) }
             let onlyTabs = SettingsTab.allCases.filter { args.contains($0.rawValue) }
-            if !only.isEmpty || !onlyTabs.isEmpty || args.contains("Setup") {
-                window.setContentSize(NSSize(width: 1220, height: 800))
+            if !only.isEmpty || !onlyTabs.isEmpty || args.contains("Setup") || args.contains("Menu") {
+                NSApp.appearance = NSAppearance(named: args.contains("--dark") ? .darkAqua : .aqua)
+                state.selectedFileID = state.movedByDate.first?.id
+                // `--height 1400` shows a long page in full.
+                let height = CommandLine.arguments.firstIndex(of: "--height")
+                    .flatMap { CommandLine.arguments.indices.contains($0 + 1) ? Double(CommandLine.arguments[$0 + 1]) : nil } ?? 800
+                window.setContentSize(NSSize(width: 1220, height: height))
                 for page in only {
                     state.page = page
                     await shoot(window, directory, page.rawValue.lowercased())
@@ -36,7 +56,8 @@ enum Snapshot {
                 window.setContentSize(NSSize(width: 1220, height: 1100))
                 for tab in onlyTabs { await shootSettings(state, tab, window, directory, "") }
                 if args.contains("Setup") { await shootSetup(state, window, directory, "") }
-                NSApp.terminate(nil)
+                if args.contains("Menu") { await shootMenus(state, directory, "", dark: false) }
+                finish(settings)
                 return
             }
 
@@ -45,7 +66,7 @@ enum Snapshot {
                 let suffix = dark ? "-dark" : ""
                 window.setContentSize(NSSize(width: 1220, height: 800))
 
-                state.selectedFileID = state.moved.first?.id
+                state.selectedFileID = state.movedByDate.first?.id
                 for page in Page.allCases {
                     state.page = page
                     await shoot(window, directory, "\(page.rawValue.lowercased())\(suffix)")
@@ -53,7 +74,7 @@ enum Snapshot {
 
                 // Show long pages in full
                 window.setContentSize(NSSize(width: 1220, height: 1700))
-                for page in [Page.home, .system] {
+                for page in [Page.home, .review, .system] {
                     state.page = page
                     await shoot(window, directory, "\(page.rawValue.lowercased())-long\(suffix)")
                 }
@@ -71,11 +92,11 @@ enum Snapshot {
                 await shoot(window, directory, "home-offline\(suffix)")
                 state.ollamaUp = real.2
 
-                state.files = real.0.filter { $0.status == "moved" && !$0.isInInbox }
+                state.setFiles(real.0.filter { $0.status == "moved" && !$0.isInInbox })
                 await shoot(window, directory, "home-tidy\(suffix)")
                 state.page = .review
                 await shoot(window, directory, "review-empty\(suffix)")
-                state.files = real.0
+                state.setFiles(real.0)
 
                 state.result = CommandResult(title: "Move suggestions",
                                              output: "  ~/Downloads/a.pdf  →  ~/Downloads/Tidywise/Topics/study/a.pdf\n2 file(s) moved. Undo: tidywise undo --last 2",
@@ -102,9 +123,9 @@ enum Snapshot {
                 window.setContentSize(NSSize(width: 1220, height: 800))
                 state.page = .home
 
-                await shootMenuBar(state, directory, "menu\(suffix)", dark: dark)
+                await shootMenus(state, directory, suffix, dark: dark)
             }
-            NSApp.terminate(nil)
+            finish(settings)
         }
     }
 
@@ -129,8 +150,21 @@ enum Snapshot {
         write(view, directory, name)
     }
 
-    private static func shootMenuBar(_ state: AppState, _ directory: URL, _ name: String, dark: Bool) async {
-        let host = NSHostingView(rootView: MenuBarView().environment(state).tint(DS.accent).background(DS.page))
+    /// The menu in its three states: as it opens, with news since the last look, and while searching.
+    private static func shootMenus(_ state: AppState, _ directory: URL, _ suffix: String, dark: Bool) async {
+        await shootMenuBar(state, MenuBarView(), directory, "menu\(suffix)", dark: dark)
+        let news = Set(state.movedByDate.prefix(2).map(\.id))
+        await shootMenuBar(state, MenuBarView(newIDs: news, hoverID: state.movedByDate.first?.id), directory, "menu-news\(suffix)", dark: dark)
+        let word = state.movedByDate.first.map { String($0.name.prefix(4)).lowercased() } ?? "a"
+        let query = CommandLine.arguments.firstIndex(of: "--menu-search").flatMap { i in
+            CommandLine.arguments.indices.contains(i + 1) ? CommandLine.arguments[i + 1] : nil
+        } ?? word
+        await shootMenuBar(state, MenuBarView(search: query), directory, "menu-search\(suffix)", dark: dark)
+        await shootMenuBar(state, MenuBarView(search: "nothing like this"), directory, "menu-search-empty\(suffix)", dark: dark)
+    }
+
+    private static func shootMenuBar(_ state: AppState, _ menu: MenuBarView, _ directory: URL, _ name: String, dark: Bool) async {
+        let host = NSHostingView(rootView: menu.environment(state).tint(DS.accent).background(DS.page))
         let size = host.fittingSize
         let panel = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false

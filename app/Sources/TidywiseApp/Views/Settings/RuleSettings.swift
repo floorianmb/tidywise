@@ -10,10 +10,21 @@ struct RuleSettings: View {
     private static let cautionLevels: [(value: Double, title: String)] = [(0.8, "Careful"), (0.6, "Balanced"), (0.4, "Generous")]
     private static let intervals = [5, 15, 30, 60]
 
+    /// “Downloads after 1 week, Desktop asks first” – the folders that don't follow the general rule.
+    private var overrides: String {
+        config.watch.compactMap { path -> String? in
+            let name = Paths.folderName(ofFolder: path)
+            if config.asksFirst(path) { return "\(name) asks first" }
+            guard let own = config.folderMinAge?[path], own != config.minAgeMinutes else { return nil }
+            return "\(name) \(WaitChoice.title(minutes: own).lowercased())"
+        }.joined(separator: ", ")
+    }
+
     var body: some View {
         SettingsCard {
             SettingRow("hourglass", "When to sort",
-                       "A file stays put until it has been unchanged for this long. That way nothing you're working on disappears.") {
+                       "A file stays put until it has been unchanged for this long. That way nothing you're working on disappears. "
+                       + "Each folder can have its own time under “Folders”\(overrides.isEmpty ? "." : " – right now: \(overrides).")") {
                 Picker("When to sort", selection: $config.minAgeMinutes) {
                     ForEach(waitChoices, id: \.minutes) { Text($0.title).tag($0.minutes) }
                 }
@@ -22,7 +33,8 @@ struct RuleSettings: View {
             }
             Divider()
             SettingToggle(symbol: "wand.and.stars", title: "Move automatically",
-                          on: "On: Tidywise moves clear cases itself. Only unclear ones end up under “Review”.",
+                          on: "On: Tidywise moves clear cases itself. Only unclear ones end up under “Review”."
+                              + (config.askFirstNames.isEmpty ? "" : " \(config.askFirstNames) \(config.askFirstNames.contains(" and ") ? "ask" : "asks") first."),
                           off: "Off: Tidywise only makes suggestions. You confirm them under “Review”.",
                           isOn: $config.autoApply)
             Divider()

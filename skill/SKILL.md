@@ -22,6 +22,7 @@ The archive is maintained by a local background service (`tidywise`, a local mod
 2. Narrow down to fit the question:
    - Topic known → `~/Downloads/Tidywise/Topics/<topic>/_index.md` (file, summary, keywords, source).
    - Time span known ("yesterday", "last week") → `~/Downloads/Tidywise/Days/YYYY-MM-DD.md`.
+   - "The file I just downloaded" → `~/Downloads/Tidywise/Recent/` (shortcuts to everything sorted in the last 14 days).
    - Term known → `grep -ril "<term>" ~/Downloads/Tidywise --include="*.md" --exclude-dir=_private --exclude-dir=_privat`
    - Web pages read → `~/Downloads/Tidywise/Links/<topic>.md`.
 3. Only then open the specific original files that look relevant (PDF, code, document). For projects that sit as folders in the watched folders (default: `~/Downloads`, `~/Documents`, `~/Desktop`), look there directly.
@@ -29,6 +30,7 @@ The archive is maintained by a local background service (`tidywise`, a local mod
 
 ## Useful commands
 - `tidywise status` – state, open suggestions
+- `tidywise find <words>` – where a sorted file is now and where it came from (name, content, topic, old folder)
 - `tidywise scan` – classify new loose files (suggestions only)
 - `tidywise links` – read the browser history now (only if the user has turned the link collection on)
 - `tidywise config` – settings: destination folder, watched folders, topics

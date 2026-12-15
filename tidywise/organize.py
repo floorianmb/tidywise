@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import stat
 import time
+import unicodedata
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -98,11 +102,42 @@ def _topics_text(cfg: Config) -> str:
     return "\n".join(f"- {t.slug}: {t.name} – {t.description}" for t in cfg.topics)
 
 
-def _scan_watch(cfg: Config) -> tuple[list[Path], set[Path]]:
-    """Only loose files at the top level. Folders (including .app bundles, unpacked ZIPs) are never touched."""
-    cutoff = time.time() - cfg.min_age_minutes * 60
-    out: list[Path] = []
-    blocked: set[Path] = set()
+@dataclass
+class Scan:
+    """What a look into the watched folders found."""
+    ready: list[Path] = field(default_factory=list)    # loose files that have sat long enough
+    waiting: set[str] = field(default_factory=set)     # there, but changed too recently to be touched
+    blocked: set[Path] = field(default_factory=set)    # folders macOS didn't let us read
+
+
+def _missing(path: str | Path) -> bool:
+    """True only if the file is certainly gone – not if it merely can't be looked at right now."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def kept_paths(store: Store | None) -> set[str]:
+    """Where the files sit that the person told Tidywise to leave alone."""
+    return {r["cur_path"] or r["orig_path"] for r in store.kept()} if store else set()
+
+
+def _fold(path: str | Path) -> str:
+    """A path the way macOS compares names: “Invoice.pdf” and “invoice.pdf” are one file, and so are the two
+    ways of writing “ä”. A kept file must stay kept when Finder shows its name spelled the other way."""
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def _scan_watch(cfg: Config, kept: set[str] | frozenset[str] = frozenset()) -> Scan:
+    """Only loose files at the top level. Folders (including .app bundles, unpacked ZIPs) are never touched,
+    and neither is a file the person asked to keep where it is."""
+    now = time.time()
+    scan = Scan()
+    kept = {_fold(k) for k in kept}
     for folder in cfg.watch:
         if not folder.is_dir():
             continue
@@ -111,30 +146,32 @@ def _scan_watch(cfg: Config) -> tuple[list[Path], set[Path]]:
         except PermissionError:
             # The app looks for "No access to" in the log to show how to grant access.
             print(f"! No access to {folder} (macOS permission missing)")
-            blocked.add(folder)
+            scan.blocked.add(folder)
             continue
+        cutoff = now - cfg.min_age_for(folder) * 60
         for p in entries:
             name = p.name
             if name.startswith(".") or name.lower() in ("icon\r",):
                 continue
-            if p.is_symlink() or not p.is_file():
-                continue
             if p.suffix.lower() in cfg.skip_extensions or name.lower() in cfg.skip_extensions:
                 continue
-            if cfg.root in p.parents:
+            if cfg.root in p.parents or _fold(p) in kept:
                 continue
             try:
-                st = p.stat()
+                st = p.lstat()
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):  # folders, symlinks, sockets …
+                continue
             if max(st.st_mtime, st.st_ctime) > cutoff:
-                continue  # still too fresh – may be in use or still downloading
-            out.append(p)
-    return out, blocked
+                scan.waiting.add(str(p))  # still too fresh – may be in use or still downloading
+                continue
+            scan.ready.append(p)
+    return scan
 
 
-def candidates(cfg: Config) -> list[Path]:
-    return _scan_watch(cfg)[0]
+def candidates(cfg: Config, store: Store | None = None) -> list[Path]:
+    return _scan_watch(cfg, kept_paths(store)).ready
 
 
 def classify(cfg: Config, p: Path) -> dict:
@@ -150,15 +187,82 @@ def classify(cfg: Config, p: Path) -> dict:
     return res
 
 
+def _follow_kept(cfg: Config, store: Store) -> None:
+    """A kept file stays kept when the person renames it or moves it to another folder Tidywise looks in.
+    It is recognised by what it is on the disk – the number macOS keeps through a rename – not by its name.
+    The numbers are noted while the files are where we know them, and looked up once one is missing."""
+    try:
+        known = json.loads(store.get_meta("kept_identity") or "{}")
+    except ValueError:
+        known = {}
+    identity: dict[str, list[int]] = {}
+    lost = []
+    for r in store.kept():
+        key = str(r["id"])
+        try:
+            st = os.lstat(r["cur_path"] or r["orig_path"])
+            identity[key] = [st.st_dev, st.st_ino]
+        except OSError:
+            if key in known:
+                identity[key] = known[key]
+                lost.append(r)
+    if lost:
+        there: dict[tuple[int, int], str] = {}
+        for folder in cfg.watch:
+            try:
+                for e in os.scandir(folder):
+                    if e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        there[(st.st_dev, st.st_ino)] = e.path
+            except OSError:
+                continue
+        taken = {_fold(p) for p in kept_paths(store)}
+        for r in lost:
+            now_at = there.get(tuple(identity[str(r["id"])]))
+            if now_at and _fold(now_at) not in taken:
+                store.drop_planned(now_at)  # a suggestion made under the new name before we caught up
+                store.update_file(r["id"], orig_path=now_at, cur_path=now_at, name=Path(now_at).name)
+                taken.add(_fold(now_at))
+    if identity != known or lost:
+        store.set_meta("kept_identity", json.dumps(identity))
+        store.commit()
+
+
+def _forget_vanished_kept(cfg: Config, store: Store, blocked: set[Path]) -> None:
+    """A kept file that was deleted or moved away needs no entry any more. Only where the folder itself can
+    be seen: while a drive is unplugged or a folder is renamed for a moment, nobody knows whether the file is gone."""
+    gone = [r["id"] for r in store.kept()
+            if (parent := Path(r["cur_path"] or r["orig_path"]).parent) not in blocked and parent.is_dir()
+            and _missing(r["cur_path"] or r["orig_path"])]
+    for file_id in gone:
+        store.drop_file(file_id)
+    if gone:
+        store.commit()
+
+
 def plan(cfg: Config, store: Store, verbose: bool = True) -> list:
     """Classify all candidates and store them as 'planned'. Moves nothing."""
-    found, blocked = _scan_watch(cfg)
+    _follow_kept(cfg, store)
+    scan = _scan_watch(cfg, kept_paths(store))
+    _forget_vanished_kept(cfg, store, scan.blocked)
+    found = scan.ready
     found_paths = {str(p) for p in found}
     dropped = False
-    for row in store.planned():  # drop suggestions for files that vanished or changed (keep folders we couldn't read)
-        if row["orig_path"] not in found_paths and Path(row["orig_path"]).parent not in blocked:
-            store.drop_planned(row["orig_path"])
-            dropped = True
+    for row in store.planned():
+        path = row["orig_path"]
+        if path in found_paths or Path(path).parent in scan.blocked:  # still due, or in a folder we couldn't read
+            continue
+        if path in scan.waiting:
+            # Touched in the meantime (opened, renamed back …). If it is still the same file, the suggestion
+            # stays – asking the model again would only repeat the answer.
+            try:
+                st = os.stat(path)
+                if row["size"] == st.st_size and row["mtime"] == st.st_mtime:
+                    continue
+            except OSError:
+                pass
+        store.drop_planned(path)  # vanished or changed
+        dropped = True
     if dropped:
         store.commit()
     for i, p in enumerate(found, 1):
@@ -219,7 +323,17 @@ def _unique(dst: Path) -> Path:
     return cand
 
 
-def apply(cfg: Config, store: Store, ids: list[int] | None = None) -> list[tuple[str, str]]:
+def _too_fresh(cfg: Config, path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return max(st.st_mtime, st.st_ctime) > time.time() - cfg.min_age_for(path.parent) * 60
+
+
+def apply(cfg: Config, store: Store, ids: list[int] | None = None, automatic: bool = False) -> list[tuple[str, str]]:
+    """Carry out suggestions. The `automatic` run leaves two kinds alone: files from a folder that asks first,
+    and files that were touched again too recently. A click in the app or `tidywise apply` moves them regardless."""
     cfg.ensure_dirs()
     done = []
     for row in store.planned():
@@ -229,6 +343,8 @@ def apply(cfg: Config, store: Store, ids: list[int] | None = None) -> list[tuple
         if not src.is_file():
             store.drop_planned(str(src))
             store.commit()
+            continue
+        if automatic and (src.parent in cfg.ask_first or _too_fresh(cfg, src)):
             continue
         dst = _unique(destination(cfg, row))
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -261,28 +377,127 @@ def set_topic(cfg: Config, store: Store, file_id: int, topic: str) -> None:
             shutil.move(str(src), str(dst))
             store.update_file(file_id, topic=topic, confidence=1.0, cur_path=str(dst))
             store.log_move("retopic", file_id, str(src), str(dst))
+    elif row["status"] == "kept":
+        raise SystemExit(f"No. {file_id} stays where it is. Let Tidywise sort it again first: tidywise unkeep {file_id}")
     else:
         raise SystemExit(f"No. {file_id} was already put back – scan again to sort it.")
     store.commit()
 
 
-def undo(cfg: Config, store: Store, last: int | None = None, ids: list[int] | None = None) -> list[tuple[str, str]]:
+def _put_back(store: Store, row, keep: bool) -> tuple[str, str] | None:
+    """Move a sorted file back to where it came from."""
+    src, dst = Path(row["cur_path"]), Path(row["orig_path"])
+    if not src.exists():
+        print(f"  ! no longer there: {src}")
+        return None
+    dst = _unique(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    store.update_file(row["id"], cur_path=str(dst), status="kept" if keep else "undone")
+    store.log_move("undo", row["id"], str(src), str(dst))
+    store.commit()
+    return str(src), str(dst)
+
+
+def undo(cfg: Config, store: Store, last: int | None = None, ids: list[int] | None = None,
+         keep: bool = True) -> list[tuple[str, str]]:
+    """Put sorted files back. With `keep` (the default) they then stay there: without it the next run would
+    find them again and sort them straight back."""
     rows = list(reversed(store.moved()))
     if ids:
         rows = [r for r in rows if r["id"] in ids]
     elif last:
         rows = rows[:last]
-    done = []
-    for row in rows:
-        src, dst = Path(row["cur_path"]), Path(row["orig_path"])
-        if not src.exists():
-            print(f"  ! no longer there: {src}")
-            continue
-        dst = _unique(dst)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-        store.update_file(row["id"], cur_path=str(dst), status="undone")
-        store.log_move("undo", row["id"], str(src), str(dst))
-        store.commit()
-        done.append((str(src), str(dst)))
+    done = [moved for row in rows if (moved := _put_back(store, row, keep))]
+    if keep and done:
+        _follow_kept(cfg, store)
     return done
+
+
+def _keep_path(cfg: Config, store: Store, given: Path) -> str:
+    """Leave a file alone by its path – also one Tidywise hasn't looked at yet."""
+    given = Path(os.path.abspath(given.expanduser()))
+    folder = next((w for w in cfg.watch if w == given.parent or _same_folder(w, given.parent)), None)
+    if folder is None:
+        raise SystemExit(f"{given} is not directly in a folder Tidywise looks in – it is never touched anyway.")
+    try:  # spelled the way the folder lists it – macOS finds “INVOICE.pdf” when the file is “invoice.pdf”
+        listed = next((n for n in os.listdir(folder) if _fold(n) == _fold(given.name)), given.name)
+    except OSError:
+        listed = given.name
+    path = folder / listed
+    try:
+        st = path.lstat()
+    except OSError:
+        raise SystemExit(f"No such file: {given}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"{given} is not a loose file – folders and shortcuts are never touched anyway.")
+    if _fold(path) in {_fold(k) for k in kept_paths(store)}:
+        return str(path)
+    planned = next((r for r in store.planned() if r["orig_path"] == str(path)), None)
+    if planned:
+        store.update_file(planned["id"], status="kept", cur_path=str(path))
+    else:  # no topic, no summary: nobody has read it, and now nobody will
+        store.add_planned(orig_path=str(path), cur_path=str(path), name=path.name, ext=path.suffix.lower(),
+                          size=st.st_size, mtime=st.st_mtime, status="kept", classified_at=None)
+    store.commit()
+    return str(path)
+
+
+def _same_folder(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def keep(cfg: Config, store: Store, targets: list[int | str | Path]) -> list[str]:
+    """Leave these files where they are from now on – by number or by path. A suggestion just stays put; a
+    file that was already sorted goes back to where it came from first; a file Tidywise hasn't looked at yet
+    is never read. Returns where each kept file sits."""
+    out = []
+    for file_id in targets:
+        if not isinstance(file_id, int):
+            out.append(_keep_path(cfg, store, Path(file_id)))
+            continue
+        row = store.get_file(file_id)
+        if not row:
+            raise SystemExit(f"No file with no. {file_id}")
+        if row["status"] == "planned":
+            store.update_file(file_id, status="kept", cur_path=row["orig_path"])
+            store.commit()
+            out.append(row["orig_path"])
+        elif row["status"] == "moved":
+            if moved := _put_back(store, row, keep=True):
+                out.append(moved[1])
+        elif row["status"] == "kept":
+            out.append(row["cur_path"] or row["orig_path"])
+    if out:
+        _follow_kept(cfg, store)
+    return out
+
+
+def unkeep(cfg: Config, store: Store, ids: list[int] | None = None) -> list[str]:
+    """Let Tidywise sort kept files again (all of them without `ids`). Each one comes back as a suggestion
+    with the topic the model chose before – no need to ask it again. A file that was kept before anyone read
+    it is simply forgotten: the next run looks at it like any new file. Returns the paths."""
+    out = []
+    for row in store.kept():
+        if ids and row["id"] not in ids:
+            continue
+        path = Path(row["cur_path"] or row["orig_path"])
+        try:
+            st = path.stat()
+        except OSError:
+            store.drop_file(row["id"])  # deleted or moved away in the meantime
+            continue
+        # Never read, or changed since it was read: the next run looks at it like any new file.
+        if not row["topic"] or row["size"] != st.st_size or row["mtime"] != st.st_mtime:
+            store.drop_file(row["id"])
+            out.append(str(path))
+            continue
+        store.drop_planned(str(path))
+        store.update_file(row["id"], status="planned", orig_path=str(path), cur_path=None, name=path.name,
+                          size=st.st_size, mtime=st.st_mtime, moved_at=None)
+        out.append(str(path))
+    store.commit()
+    return out

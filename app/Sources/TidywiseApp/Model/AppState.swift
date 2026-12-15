@@ -55,6 +55,14 @@ struct CommandResult: Equatable {
     let title: String
     let output: String
     let failed: Bool
+    /// A way back, offered next to the message – “Sort it again” after putting a file back, for example.
+    var followUp: FollowUp?
+
+    struct FollowUp: Equatable {
+        let title: String
+        let args: [String]
+        let done: String
+    }
 
     /// Last line of the output without the terminal hints – enough as a summary.
     var summary: String? {
@@ -72,6 +80,8 @@ final class AppState {
     /// The start page can be chosen with `open -a Tidywise --args -page Files` (handy for testing)
     var page: Page = Page(rawValue: UserDefaults.standard.string(forKey: "page") ?? "") ?? .home
     var fileTopic: String?
+    /// What the Files page is searching for – the menu bar hands its search over with “Show all matches”.
+    var fileSearch = ""
     var selectedFileID: FileItem.ID?
     var linkTopic: String?
     var settingsTab: SettingsTab = .folders
@@ -91,7 +101,16 @@ final class AppState {
     /// “Done” in setup was pressed and the last checks before saving are running.
     var finishingSetup = false
     var saveChain: Task<Void, Never>?
+    /// Every file Tidywise knows about: suggestions, sorted files and the ones that stay put. Set through
+    /// `setFiles`, which also fills the lists below – views read those instead of filtering on every redraw.
     var files: [FileItem] = []
+    var planned: [FileItem] = []
+    var moved: [FileItem] = []
+    var inbox: [FileItem] = []
+    /// Files the person wants left where they are (“Leave here”, or put back).
+    var kept: [FileItem] = []
+    /// The sorted files, most recently moved first.
+    var movedByDate: [FileItem] = []
     var links: [LinkItem] = []
     var searches: [SearchItem] = []
     var calls: [LLMCall] = []
@@ -99,6 +118,8 @@ final class AppState {
 
     // Live state
     var activity: Activity?
+    /// A run is in progress right now (its process exists) – checked on every beat, see `AppState+Refresh`.
+    var runAlive = false
     var ollamaUp = false
     var ollamaVersion: String?
     var loadedModels: [LoadedModel] = []
@@ -145,14 +166,34 @@ final class AppState {
 
     /// Only after the first check is it known whether Ollama is running – claim nothing until then.
     var ready = false
-    private var started = false
+
+    // Finding things again
+    /// Files that were sorted while the app was running and that the person hasn't been shown yet. Kept by
+    /// file, not by time: clocks, time zones and two moves in the same second can't make one of them vanish.
+    var unseenIDs = Set(UserDefaults.standard.array(forKey: "unseenMoves") as? [Int] ?? [])
+    /// The rows the open menu marks as new. Showing them is what makes them seen.
+    var menuNews: Set<Int> = []
+    @ObservationIgnored var menuOpen = false
+    /// Say so with a notification when Tidywise moves files on its own.
+    var notifyMoves = UserDefaults.standard.bool(forKey: "notifyMoves")
+
+    // Bookkeeping of the refresh loop – nothing a view depends on.
+    @ObservationIgnored var started = false
+    @ObservationIgnored var nap: Task<Void, Never>?
+    @ObservationIgnored var wakeRequested = false
+    @ObservationIgnored var lastChecked: [String: Date] = [:]
+    @ObservationIgnored let probe = Probe()
+    @ObservationIgnored var knownMoved: Set<Int>?
+    /// The files a command of the app itself is moving right now – no news to the person. Everything else
+    /// that gets sorted meanwhile is, also while that command is still waiting for a run to finish.
+    @ObservationIgnored var ownMoves: Set<Int> = []
+    /// How often the loop looked and how often it had to read – written to a file in test mode (`writeTestReport`).
+    @ObservationIgnored var work: [String: Int] = [:]
+    @ObservationIgnored var haystacks: [Int: String]?
 
     // MARK: Derived values
 
-    var planned: [FileItem] { files.filter { $0.status == "planned" } }
-    var moved: [FileItem] { files.filter { $0.status == "moved" } }
-    var inbox: [FileItem] { moved.filter(\.isInInbox) }
-    var isBusy: Bool { activity?.isAlive == true || runningCommand != nil }
+    var isBusy: Bool { runAlive || runningCommand != nil }
     /// Setup replaces the main window until a configuration exists.
     var showSetup: Bool { setupRequested || (configLoaded && (!cliInstalled || !config.exists)) }
     /// Is the chosen model on disk? Ollama treats “name” and “name:latest” as the same.
@@ -174,8 +215,13 @@ final class AppState {
     var reviewCount: Int { planned.count + inbox.count }
     var movedThisWeek: Int {
         let limit = Date.now.addingTimeInterval(-7 * 24 * 3600)
-        return moved.filter { ($0.movedAt ?? .distantPast) > limit }.count
+        return movedByDate.prefix { ($0.movedAt ?? .distantPast) > limit }.count
     }
+    /// Sorted since the person last looked – what the menu bar icon counts and the menu marks as new.
+    var unseenMoves: [FileItem] { unseenIDs.isEmpty ? [] : movedByDate.filter { unseenIDs.contains($0.id) } }
+    /// The number next to the menu bar icon: what is waiting for a decision plus what was sorted unseen.
+    /// A file that went to the inbox unseen is one thing to look at, not two.
+    var attentionCount: Int { reviewCount + unseenMoves.filter { !$0.isInInbox }.count }
 
     var health: Health {
         if !ready || !configLoaded { return .starting }
@@ -217,7 +263,7 @@ final class AppState {
     var lastRun: Date? { Format.date(meta["agent_last_run"]) }
     /// Tokens/s of the most recent calls, oldest first (for sparklines).
     var recentTPS: [Double] { Array(calls.prefix(24).compactMap(\.tokensPerSecond).reversed()) }
-    var isWorking: Bool { activity?.isAlive == true }
+    var isWorking: Bool { runAlive }
 
     var exitCodeText: String {
         guard let raw = service.lastExit else { return "–" }
@@ -279,115 +325,119 @@ final class AppState {
     }
     var accessBlocked: Bool { chromeBlocked || foldersBlocked }
 
-    // MARK: Refreshing
+    // MARK: Files
 
-    func start() {
-        guard !started else { return }
-        started = true
-        Task { await refreshAll() }
-        Task {
-            while true {
-                try? await Task.sleep(for: .seconds(1))
-                await refreshLive()
-            }
+    /// Takes over what the database holds and derives the lists the views show.
+    func setFiles(_ all: [FileItem]) {
+        guard all != files else { return }
+        files = all
+        planned = all.filter { $0.status == "planned" }
+        moved = all.filter { $0.status == "moved" }
+        inbox = moved.filter(\.isInInbox)
+        kept = all.filter { $0.status == "kept" }
+        movedByDate = moved.sorted { ($0.movedAt ?? .distantPast) > ($1.movedAt ?? .distantPast) }
+        haystacks = nil
+    }
+
+    /// “Where did it go?” Every word has to appear somewhere: in the name, the summary, the keywords, the topic
+    /// or the folder the file came from. Sorted files first (newest first), then the ones still in their folder.
+    func find(_ text: String, limit: Int = .max, sortedOnly: Bool = false) -> [FileItem] {
+        let words = Self.fold(text).split(separator: " ")
+        guard !words.isEmpty else { return [] }
+        if haystacks == nil {
+            haystacks = Dictionary(uniqueKeysWithValues: files.map { f in
+                let topic = f.isInInbox ? "Inbox" : config.topicName(f.topic)
+                return (f.id, Self.fold([f.name, f.summary, f.keywords, topic, f.originName].joined(separator: " ")))
+            })
         }
-        Task {
-            while true {
-                try? await Task.sleep(for: .seconds(4))
-                await refreshData()
-            }
+        var hits: [FileItem] = []
+        for f in movedByDate + (sortedOnly ? [] : planned + kept) {
+            guard let hay = haystacks?[f.id], words.allSatisfy({ hay.contains($0) }) else { continue }
+            hits.append(f)
+            if hits.count == limit { break }
         }
-        // Clock: while the app is running, kick off a run at the configured interval.
+        return hits
+    }
+
+    /// Lower case and without accents, so “resume” finds “Résumé”.
+    private static func fold(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    /// These files were just shown to the person (or acted on by them).
+    func markSeen(_ ids: Set<Int>) {
+        setUnseen(unseenIDs.subtracting(ids))
+    }
+
+    func setUnseen(_ ids: Set<Int>) {
+        guard ids != unseenIDs else { return }
+        unseenIDs = ids
+        UserDefaults.standard.set(ids.sorted(), forKey: "unseenMoves")
+        showNews()  // sorted while the menu is open: it is on screen now, so it is marked now
+    }
+
+    func menuOpened() {
+        menuOpen = true
+        wake()
+        showNews()
+    }
+
+    func menuClosed() {
+        menuOpen = false
+        menuNews = []
+    }
+
+    private func showNews() {
+        guard menuOpen, !unseenIDs.isEmpty else { return }
+        menuNews.formUnion(unseenIDs)
+        markSeen(unseenIDs)
+    }
+
+    func setNotifyMoves(_ on: Bool) {
+        guard on != notifyMoves else { return }
+        notifyMoves = on
+        UserDefaults.standard.set(on, forKey: "notifyMoves")
+        guard on else { return }
         Task {
-            try? await Task.sleep(for: .seconds(5))
-            while true {
-                scheduleTick()
-                try? await Task.sleep(for: .seconds(30))
-            }
+            Notifier.shared.attach(self)
+            if await Notifier.shared.requestPermission() { return }
+            notifyMoves = false
+            UserDefaults.standard.set(false, forKey: "notifyMoves")
+            result = CommandResult(title: "Notifications",
+                                   output: "macOS doesn't show notifications from Tidywise. Allow them under System Settings › Notifications › Tidywise, then turn this on again.",
+                                   failed: true)
         }
-    }
-
-    private func scheduleTick() {
-        guard Snapshot.directory == nil, ready, ollamaUp, modelInstalled, canRunAI, let next = nextRun, next <= .now else { return }
-        runServiceNow()
-    }
-
-    func refreshAll() async {
-        await refreshLive()
-        await refreshData()
-    }
-
-    func refreshLive() async {
-        let ollama = Ollama(baseURL: config.ollamaURL)
-        let usesOllama = config.usesOllama
-        let server = LocalServer(baseURL: config.serverURL)
-        async let models = usesOllama ? ollama.loadedModels() : nil
-        async let onDisk = usesOllama ? ollama.installedModels()
-                                      : await server.modelIDs()?.map { InstalledModel(name: $0, size: 0) }
-        let (act, procs, mem) = await Task.detached {
-            (Sources.readActivity(), Sources.ollamaProcesses(), Sources.systemMemory())
-        }.value
-        let installed = await onDisk
-        // Another server: reachable = it lists its models; which one is loaded is its business.
-        let loaded = usesOllama ? await models : (installed == nil ? nil : [])
-        if let installed { installedModels = installed } else if !usesOllama { installedModels = [] }
-        let wasBusy = activity?.isAlive == true
-        activity = act
-        processes = procs
-        memoryUsed = mem.used
-        memoryTotal = mem.total
-        ollamaUp = loaded != nil
-        loadedModels = loaded ?? []
-        ready = true
-        if usesOllama, ollamaVersion == nil, ollamaUp { ollamaVersion = await ollama.version() }
-        // As soon as a run ends, fetch fresh data right away
-        if wasBusy && act?.isAlive != true { await refreshData() }
-    }
-
-    func refreshData() async {
-        let live = Snapshot.directory == nil
-        let (snap, svc, log, cfg) = await Task.detached {
-            // Downloaded app: (re)write the launcher and refresh launchd if the app moved or Python changed.
-            if Backend.isBundled, live, let python = Backend.prepare() {
-                Backend.refreshServiceIfNeeded(python: python)
-            }
-            return (Sources.readDatabase(), Sources.serviceStatus(), Sources.logTail(), ConfigStore.load())
-        }.value
-        files = snap.files
-        links = snap.links
-        searches = snap.searches
-        calls = snap.calls
-        meta = snap.meta
-        service = svc
-        logTail = log
-        cliInstalled = ConfigStore.cliInstalled
-        if pendingSaves == 0 { apply(cfg) }
-        configLoaded = true
-        if helperPath == nil, cliInstalled { helperPath = await Task.detached { Sources.helperPath() }.value }
     }
 
     /// Applies a configuration that was read – including the topics' colors and symbols.
     func apply(_ cfg: TidywiseConfig) {
         guard cfg != config || TopicStyle.isEmpty else { return }
         config = cfg
+        haystacks = nil  // the search knows topics by name
         TopicStyle.register(cfg.topics)
     }
 
     // MARK: Actions
 
     /// After a successful run, `summary` replaces the CLI output with one sentence for the app.
-    func runCLI(_ title: String, _ args: [String], needsAI: Bool = false, summary: (@MainActor () -> String)? = nil) {
+    func runCLI(_ title: String, _ args: [String], needsAI: Bool = false, followUp: CommandResult.FollowUp? = nil,
+                summary: (@MainActor () -> String)? = nil) {
         guard runningCommand == nil, !needsAI || canRunAI else { return }
         runningCommand = title
+        if args.first == "apply" {  // the files it names, or every open suggestion
+            let named = args.dropFirst().compactMap { Int($0) }
+            ownMoves = Set(named.isEmpty ? planned.map(\.id) : named)
+        }
         result = nil
         Task {
             let r = await Shell.runAsync(Paths.cli.path, args)
             await refreshData()
+            ownMoves = []
             runningCommand = nil
             if needsAI, !r.ok, !aiEnabled {
                 result = CommandResult(title: title, output: "Cancelled – AI was turned off.", failed: false)
             } else if r.ok, let summary {
-                result = CommandResult(title: title, output: summary(), failed: false)
+                result = CommandResult(title: title, output: summary(), failed: false, followUp: followUp)
             } else {
                 result = CommandResult(title: title, output: r.output.trimmingCharacters(in: .whitespacesAndNewlines), failed: !r.ok)
             }
@@ -414,7 +464,78 @@ final class AppState {
         runCLI(ids.count == 1 ? "Move file" : "Move \(ids.count) files", ["apply"] + ids.map(String.init))
     }
     func setTopic(_ file: FileItem, _ slug: String) { runCLI("\(file.name) → \(config.topicName(slug))", ["set", "\(file.id)", slug]) }
-    func undo(_ file: FileItem) { runCLI("Put back \(file.name)", ["undo", "\(file.id)"]) }
+    /// Back to where it was – and it stays there: Tidywise doesn't suggest it again.
+    func undo(_ file: FileItem) {
+        let folder = file.originName
+        runCLI("Put back \(file.name)", ["undo", "\(file.id)"],
+               followUp: .init(title: "Sort it again", args: ["unkeep", "\(file.id)"], done: "\(file.name) is a suggestion again.")) {
+            "\(file.name) is back in \(folder). Tidywise won't sort it again."
+        }
+    }
+
+    /// The button next to a message: take back what was just done.
+    func perform(_ followUp: CommandResult.FollowUp) {
+        runCLI(followUp.title, followUp.args) { followUp.done }
+    }
+
+    func undo(_ files: [FileItem]) {
+        guard files.count != 1 else { return undo(files[0]) }
+        guard !files.isEmpty else { return }
+        runCLI("Put back \(files.count) files", ["undo"] + files.map { "\($0.id)" }) {
+            "Back where they were. Tidywise leaves them there from now on."
+        }
+    }
+
+    /// “Leave here”: the file stays in its folder and is never suggested again.
+    func keep(_ file: FileItem) {
+        let folder = file.originName
+        runCLI("Leave \(file.name) here", ["keep", "\(file.id)"],
+               followUp: .init(title: "Undo", args: ["unkeep", "\(file.id)"], done: "\(file.name) is a suggestion again.")) {
+            "\(file.name) stays in \(folder). Tidywise won't ask about it again."
+        }
+    }
+
+    /// Changed your mind: a file that stays put becomes a suggestion again (without asking the AI again).
+    func unkeep(_ file: FileItem) {
+        let unread = file.topic == nil  // kept before Tidywise ever looked at it
+        runCLI("Sort \(file.name) after all", ["unkeep", "\(file.id)"]) {
+            unread ? "Tidywise looks at it on its next check." : "It's back among the suggestions."
+        }
+    }
+
+    /// Leave files alone by pointing at them – picked in a panel or dropped on the window. Works before
+    /// Tidywise has got to them, which is the point: with “Move automatically” there is no suggestion to refuse.
+    func keepFiles(at paths: [String]) {
+        // The same folder can be written in more than one way (capitals, /tmp and /private/tmp, a link).
+        let mine = paths.filter { path in
+            let folder = (path as NSString).deletingLastPathComponent
+            return config.watch.contains { Paths.isSameFolder($0, folder) }
+        }
+        guard !mine.isEmpty else {
+            if let first = paths.first {
+                result = CommandResult(title: "Leave here",
+                                       output: "\((first as NSString).lastPathComponent) isn't directly in a folder Tidywise looks in – it is never touched anyway.",
+                                       failed: false)
+            }
+            return
+        }
+        let what = mine.count == 1 ? (mine[0] as NSString).lastPathComponent : "\(mine.count) files"
+        runCLI("Leave \(what) here", ["keep"] + mine) {
+            mine.count == 1 ? "\(what) stays where it is. Tidywise won't move or read it."
+                            : "\(what) stay where they are. Tidywise won't move or read them."
+        }
+    }
+
+    func chooseFilesToKeep() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Leave here"
+        panel.message = "Which files should stay where they are? Tidywise will never move or read them."
+        panel.directoryURL = config.watch.first.map { URL(fileURLWithPath: $0) }
+        if panel.runModal() == .OK { keepFiles(at: panel.urls.map(\.path)) }
+    }
 
     // MARK: Navigation
 
@@ -438,7 +559,12 @@ final class AppState {
         guard canRunAI else { return }
         lastKick = .now
         Task {
-            _ = await Shell.runAsync("/bin/launchctl", ["kickstart", "gui/\(getuid())/\(Paths.serviceLabel)"])
+            if Paths.sandboxed {
+                // Test and demo data: do the run ourselves – the real background service stays out of it.
+                Task.detached(priority: .utility) { Sources.appendLog(Shell.run(Paths.cli.path, ["agent"]).output) }
+            } else {
+                _ = await Shell.runAsync("/bin/launchctl", ["kickstart", "gui/\(getuid())/\(Paths.serviceLabel)"])
+            }
             try? await Task.sleep(for: .seconds(1))
             await refreshAll()
         }
@@ -476,7 +602,7 @@ final class AppState {
         UserDefaults.standard.set(on, forKey: "aiEnabled")
         if on {
             // Check right away in case a run is due
-            Task { await refreshAll(); scheduleTick() }
+            Task { await refreshAll(); await runIfDue() }
         } else {
             stopping = true
             Task {
@@ -490,7 +616,9 @@ final class AppState {
     /// Stops any runs in progress (the service and commands from the app) and unloads the model from memory.
     /// Synchronous, so that it still completes fully when the app quits.
     nonisolated static func stopRunsAndUnload(timeout: TimeInterval) {
-        _ = Shell.run("/bin/launchctl", ["kill", "SIGTERM", "gui/\(getuid())/\(Paths.serviceLabel)"])
+        if !Paths.sandboxed {  // with test data, the real service's run is none of this app's business
+            _ = Shell.run("/bin/launchctl", ["kill", "SIGTERM", "gui/\(getuid())/\(Paths.serviceLabel)"])
+        }
         if let a = Sources.readActivity(), a.isAlive, let pid = a.pid { kill(pid_t(pid), SIGTERM) }
         // Wait briefly until the run is gone – otherwise its last request loads the model right back in.
         let deadline = Date.now.addingTimeInterval(3)
@@ -505,6 +633,10 @@ final class AppState {
     }
 
     func setLaunchAtLogin(_ on: Bool) {
+        guard !Paths.sandboxed else {  // a test copy at login would run without its test settings – on the real data
+            result = CommandResult(title: "Start at login", output: "Not with test data: this copy of the app would start on your real files.", failed: true)
+            return
+        }
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
@@ -526,8 +658,31 @@ final class AppState {
         }
         NSWorkspace.shared.open(config.root)
     }
-    func reveal(_ file: FileItem) { NSWorkspace.shared.activateFileViewerSelecting([file.currentURL]) }
-    func open(_ file: FileItem) { NSWorkspace.shared.open(file.currentURL) }
+    func reveal(_ file: FileItem) {
+        guard stillThere(file) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([file.currentURL])
+    }
+
+    func open(_ file: FileItem) {
+        guard stillThere(file) else { return }
+        NSWorkspace.shared.open(file.currentURL)
+    }
+
+    /// Moved or deleted outside Tidywise? Then say so instead of doing nothing.
+    private func stillThere(_ file: FileItem) -> Bool {
+        if FileManager.default.fileExists(atPath: file.currentURL.path) { return true }
+        result = CommandResult(title: file.name,
+                               output: "It isn't in “\(Paths.short(file.currentURL.deletingLastPathComponent().path))” anymore – moved or deleted outside Tidywise.",
+                               failed: true)
+        return false
+    }
+
+    /// The folder with shortcuts to everything sorted lately (the CLI keeps it current).
+    var recentFolder: URL { config.root.appending(path: config.folderName("recent", default: "Recent")) }
+    func openRecentFolder() {
+        guard FileManager.default.fileExists(atPath: recentFolder.path) else { return openRoot() }
+        NSWorkspace.shared.open(recentFolder)
+    }
 
     func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {

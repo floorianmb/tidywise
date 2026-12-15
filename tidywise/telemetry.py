@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS llm_calls(
 """
 
 
+KEEP_CALLS = 3000
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -37,13 +40,15 @@ def record_call(cfg: Config, kind: str, label: str, data: dict | None, images: i
     try:
         con = sqlite3.connect(cfg.db_path, timeout=30)
         con.executescript(SCHEMA)
-        con.execute(
+        cur = con.execute(
             """INSERT INTO llm_calls(at, model, kind, label, prompt_tokens, output_tokens, prompt_ms, eval_ms,
                                      load_ms, total_ms, images, ok, error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (_now(), cfg.model, kind, label[:200], (data or {}).get("prompt_eval_count"), (data or {}).get("eval_count"),
              ns("prompt_eval_duration"), ns("eval_duration"), ns("load_duration"), ns("total_duration"),
              images, 0 if error else 1, error),
         )
+        if cur.lastrowid and cur.lastrowid % 200 == 0:  # the app shows the latest few hundred; keep the table small
+            con.execute("DELETE FROM llm_calls WHERE id <= ?", (cur.lastrowid - KEEP_CALLS,))
         con.commit()
         con.close()
     except sqlite3.Error:

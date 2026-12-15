@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ FALLBACK = "other"
 LEGACY_FALLBACK = "sonstiges"
 RESERVED_SLUGS = {"new", "neu", "_inbox", "_private", "_privat"}
 SUBFOLDERS = ("none", "year", "month")
+MAX_AGE_MINUTES = 60 * 24 * 365
 # How Tidywise talks to the local model: Ollama's own API, or the OpenAI-style API that LM Studio,
 # mlx-lm (`mlx_lm.server`) and llama.cpp (`llama-server`) offer.
 LLM_BACKENDS = ("ollama", "openai")
@@ -70,6 +72,8 @@ class Config:
     profile: str
     summary_language: str
     min_age_minutes: float
+    folder_min_age_minutes: dict[Path, float]
+    ask_first: list[Path]
     min_confidence: float
     auto_apply: bool
     subfolders: str
@@ -112,6 +116,11 @@ class Config:
         return self._dir("Days", "Tage")
 
     @property
+    def recent_dir(self) -> Path:
+        """Shortcuts to the files sorted lately – so they are one click away in Finder and in every Open dialog."""
+        return self.root / ("Zuletzt" if self.topics_dir.name == "Themen" else "Recent")
+
+    @property
     def inbox_dir(self) -> Path:
         return self._dir("_inbox")
 
@@ -130,6 +139,10 @@ class Config:
 
     def topic(self, slug: str) -> Topic | None:
         return next((t for t in self.topics if t.slug == slug), None)
+
+    def min_age_for(self, folder: Path) -> float:
+        """Minutes a file has to sit untouched in `folder` – its own waiting time, or the general one."""
+        return self.folder_min_age_minutes.get(folder, self.min_age_minutes)
 
     def ensure_dirs(self) -> None:
         for d in (self.state_dir, self.topics_dir, self.links_dir, self.days_dir, self.inbox_dir, self.private_dir):
@@ -265,7 +278,9 @@ def _from_raw(raw: dict, *, strict: bool = False) -> Config:
         allow_remote_llm=bool(raw.get("allow_remote_llm", False)),
         profile=str(raw.get("profile") or "").strip(),
         summary_language=str(raw.get("summary_language") or "English").strip(),
-        min_age_minutes=number("min_age_minutes", 60, 0, 60 * 24 * 365),
+        min_age_minutes=number("min_age_minutes", 60, 0, MAX_AGE_MINUTES),
+        folder_min_age_minutes=_folder_ages(raw.get("folder_min_age_minutes"), watch, strict=strict),
+        ask_first=_ask_first(raw.get("ask_first"), watch, strict=strict),
         min_confidence=number("min_confidence", 0.6, 0, 1),
         auto_apply=bool(raw.get("auto_apply", False)),
         subfolders=subfolders if subfolders in SUBFOLDERS else "none",
@@ -302,6 +317,53 @@ def _browsers(values) -> list[str]:
     """Known browsers in a fixed order; Chrome if nothing (valid) is set – that was the only one before."""
     chosen = {str(v).strip().lower() for v in values or []}
     return [b for b in BROWSER_IDS if b in chosen] or ["chrome"]
+
+
+def _as_watched(path: Path, watch: list[Path]) -> Path:
+    """The folder as the watch list spells it (“~/downloads” means “~/Downloads” on a Mac)."""
+    key = unicodedata.normalize("NFC", str(path)).casefold().rstrip("/")
+    for w in watch:
+        if unicodedata.normalize("NFC", str(w)).casefold().rstrip("/") == key:
+            return w
+    for w in watch:  # or the same folder by another route (/tmp and /private/tmp, a link)
+        try:
+            if os.path.samefile(path, w):
+                return w
+        except OSError:
+            continue
+    return path
+
+
+def _folder_ages(values, watch: list[Path], *, strict: bool) -> dict[Path, float]:
+    """Waiting times of single folders (minutes). A rule for a folder that isn't on the watch list (any more)
+    is kept: it applies again as soon as the folder is back, instead of silently turning into the general one."""
+    if not isinstance(values, dict):
+        if strict and values not in (None, ""):
+            raise ConfigError("“folder_min_age_minutes” lists folders with their waiting time in minutes.")
+        return {}
+    out: dict[Path, float] = {}
+    for folder, minutes in values.items():
+        try:
+            minutes = float(minutes)
+        except (TypeError, ValueError):
+            if strict:
+                raise ConfigError(f"The waiting time for “{folder}” must be a number of minutes.") from None
+            continue
+        if str(folder).strip():
+            out[_as_watched(_path(folder), watch)] = min(MAX_AGE_MINUTES, max(0.0, minutes))
+    return out
+
+
+def _ask_first(values, watch: list[Path], *, strict: bool) -> list[Path]:
+    """Folders whose files are only ever suggested. A folder that isn't on the watch list (any more) stays
+    in the list – taking Downloads off and on again must not quietly allow moving its files."""
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        if strict and values is not None:
+            raise ConfigError("“ask_first” is a list of folders, e.g. [\"~/Downloads\"].")
+        return []
+    return list(dict.fromkeys(_as_watched(_path(v), watch) for v in values if str(v).strip()))
 
 
 def _extensions(values) -> list[str]:
@@ -363,6 +425,8 @@ def to_dict(cfg: Config, path: Path | None = None) -> dict:
         "profile": cfg.profile,
         "summary_language": cfg.summary_language,
         "min_age_minutes": cfg.min_age_minutes,
+        "folder_min_age_minutes": {str(p): m for p, m in cfg.folder_min_age_minutes.items()},
+        "ask_first": [str(p) for p in cfg.ask_first],
         "min_confidence": cfg.min_confidence,
         "auto_apply": cfg.auto_apply,
         "subfolders": cfg.subfolders,
@@ -375,7 +439,7 @@ def to_dict(cfg: Config, path: Path | None = None) -> dict:
         "mcp_enabled": cfg.mcp_enabled,
         "skip_extensions": cfg.skip_extensions,
         "folder_names": {"topics": cfg.topics_dir.name, "days": cfg.days_dir.name, "private": cfg.private_dir.name,
-                         "inbox": cfg.inbox_dir.name, "links": cfg.links_dir.name},
+                         "inbox": cfg.inbox_dir.name, "links": cfg.links_dir.name, "recent": cfg.recent_dir.name},
         "topics": [{"slug": t.slug, "name": t.name, "description": t.description, "symbol": t.symbol, "color": t.color}
                    for t in cfg.topics],
     }
@@ -387,7 +451,7 @@ def to_toml(cfg: Config) -> str:
         "# Settings for Tidywise. The easiest way to change them is in the app under Settings.",
         "# Editing by hand works too – but the file is rewritten the next time the app saves.",
         "",
-        "# Where files are sorted to. Topics/, Links/, Days/, _inbox/ and AGENTS.md are created here.",
+        "# Where files are sorted to. Topics/, Recent/, Links/, Days/, _inbox/ and AGENTS.md are created here.",
         f"root = {_q(_short(cfg.root))}",
         "",
         "# Where Tidywise looks. Only loose files directly in these folders – subfolders are never touched.",
@@ -395,8 +459,14 @@ def to_toml(cfg: Config) -> str:
         "",
         "# Leave a file alone until it has been unchanged for this many minutes (running downloads, open work).",
         f"min_age_minutes = {num(cfg.min_age_minutes)}",
+        "# Folders that wait longer or shorter than that, in minutes – e.g. { \"~/Downloads\" = 10080 } for a week.",
+        "folder_min_age_minutes = {" + ", ".join(f"{_q(_short(p))} = {num(m)}" for p, m in cfg.folder_min_age_minutes.items()).join(
+            (" ", " ") if cfg.folder_min_age_minutes else ("", "")) + "}",
         "# false: suggestions only, you confirm. true: confident cases are moved automatically.",
         f"auto_apply = {str(cfg.auto_apply).lower()}",
+        "# Folders that always ask first: their files are suggested, but even with auto_apply nothing leaves them",
+        "# without your OK – e.g. [\"~/Downloads\"].",
+        f"ask_first = {_list([_short(p) for p in cfg.ask_first])}",
         "# Below this confidence (0–1) a file goes to _inbox/ instead of a topic.",
         f"min_confidence = {num(cfg.min_confidence)}",
         '# Subfolders inside a topic: "none", "year" (Topics/finance/2026) or "month" (…/2026/2026-03).',

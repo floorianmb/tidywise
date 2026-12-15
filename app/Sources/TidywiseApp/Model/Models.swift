@@ -28,6 +28,12 @@ struct TidywiseConfig: Codable, Equatable {
     var profile = ""
     var summaryLanguage = "English"
     var minAgeMinutes: Double = 60
+    /// Folders that wait longer or shorter than the rest: path → minutes. Optional so that a CLI without this
+    /// setting still decodes; nil is not sent, so the CLI keeps its value.
+    var folderMinAge: [String: Double]?
+    /// Folders whose files are only ever suggested, even while “Move automatically” is on. Optional for the
+    /// same reason.
+    var askFirst: [String]?
     var minConfidence: Double = 0.6
     var autoApply = false
     var subfolders = "none"
@@ -56,6 +62,8 @@ struct TidywiseConfig: Codable, Equatable {
         case llmBackend = "llm_backend"
         case llmURL = "llm_url"
         case minAgeMinutes = "min_age_minutes"
+        case folderMinAge = "folder_min_age_minutes"
+        case askFirst = "ask_first"
         case minConfidence = "min_confidence"
         case autoApply = "auto_apply"
         case intervalMinutes = "interval_minutes"
@@ -104,6 +112,17 @@ struct TidywiseConfig: Codable, Equatable {
 
     /// “an hour”, “10 minutes” – how long a file has to sit before Tidywise touches it.
     var minAgeText: String { WaitChoice.text(minutes: minAgeMinutes) }
+
+    /// How long files in this folder stay untouched (its own waiting time, or the general one).
+    func minAge(forFolder path: String) -> Double { folderMinAge?[path] ?? minAgeMinutes }
+
+    /// Does this folder keep its files until you say so? Only a question while Tidywise moves things on its own.
+    func asksFirst(_ path: String) -> Bool { autoApply && (askFirst?.contains(path) ?? false) }
+    /// “Downloads”, “Downloads and Desktop” – the watched folders that ask first; empty if none does.
+    var askFirstNames: String {
+        let names = watch.filter(asksFirst).map { Paths.folderName(ofFolder: $0) }
+        return names.count < 2 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + names.last!
+    }
 }
 
 /// Selectable waiting times, in words instead of minutes.
@@ -111,6 +130,11 @@ enum WaitChoice {
     static let all: [(minutes: Double, title: String)] = [
         (0, "Right away"), (10, "After 10 minutes"), (60, "After 1 hour"), (24 * 60, "After 1 day"), (7 * 24 * 60, "After 1 week"),
     ]
+
+    /// “After 1 hour” – as a choice in a menu.
+    static func title(minutes: Double) -> String {
+        all.first { $0.minutes == minutes }?.title ?? "After \(text(minutes: minutes))"
+    }
 
     static func text(minutes: Double) -> String {
         switch minutes {
@@ -140,10 +164,13 @@ struct FileItem: Identifiable, Hashable {
     let movedAt: Date?
     let classifiedAt: Date?
 
+    /// Asked for every row on every redraw – plain string work instead of taking the path apart as a URL.
     var isInInbox: Bool {
-        guard let curPath else { return false }
-        return URL(fileURLWithPath: curPath).deletingLastPathComponent().lastPathComponent == "_inbox"
+        guard let curPath, let slash = curPath.lastIndex(of: "/") else { return false }
+        return curPath[..<slash].hasSuffix("/_inbox")
     }
+    /// “Downloads”, “Desktop” … – the folder the file was in before Tidywise touched it.
+    var originName: String { Paths.folderName(of: origPath) }
     var currentURL: URL { URL(fileURLWithPath: curPath ?? origPath) }
     var ext: String { (name as NSString).pathExtension.lowercased() }
 }

@@ -28,7 +28,46 @@ enum Format {
 
     static func date(_ s: String?) -> Date? {
         guard let s, !s.isEmpty else { return nil }
+        if let local = localDate(s) { return local }
         return isoWithZone.date(from: s) ?? isoLocal.date(from: String(s.prefix(19)))
+    }
+
+    /// “2026-12-15T15:19:04” in local time – how the CLI writes every timestamp. Read by hand: the formatters
+    /// take about fifty times as long, and one refresh reads thousands of these. The hour that happens twice
+    /// when summer time ends is read as the first of the two (as Python reads it), and a time the clocks
+    /// skipped in spring as the moment they jumped to; the formatters decide both the other way round.
+    private static func localDate(_ s: String) -> Date? {
+        var utf8 = s.utf8.makeIterator()
+        func digits(_ n: Int) -> Int32? {
+            var value: Int32 = 0
+            for _ in 0..<n {
+                guard let c = utf8.next(), c >= 48, c <= 57 else { return nil }
+                value = value * 10 + Int32(c - 48)
+            }
+            return value
+        }
+        func skip(_ a: UInt8, _ b: UInt8? = nil) -> Bool {
+            guard let c = utf8.next() else { return false }
+            return c == a || c == b
+        }
+        guard let year = digits(4), skip(45), let month = digits(2), skip(45), let day = digits(2), skip(84, 32),
+              let hour = digits(2), skip(58), let minute = digits(2), skip(58), let second = digits(2) else { return nil }
+        guard (1...12).contains(month), (1...31).contains(day), hour < 24, minute < 60, second < 61 else { return nil }
+        // A fraction of a second may follow; a time zone means it isn't local time – the formatters handle that.
+        if let next = utf8.next() {
+            guard next == 46 else { return nil }
+            while let c = utf8.next() { guard c >= 48, c <= 57 else { return nil } }
+        }
+        var t = tm()
+        t.tm_year = year - 1900
+        t.tm_mon = month - 1
+        t.tm_mday = day
+        t.tm_hour = hour
+        t.tm_min = minute
+        t.tm_sec = second
+        t.tm_isdst = -1
+        let seconds = mktime(&t)
+        return seconds == -1 ? nil : Date(timeIntervalSince1970: TimeInterval(seconds))
     }
 
     static func relative(_ date: Date?) -> String {

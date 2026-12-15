@@ -2,6 +2,7 @@
 link collection. Where each browser keeps its history and how to read it: browsers.py."""
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -197,6 +198,20 @@ def classify_pairs(cfg: Config, pairs: list[tuple[str, str]], task: str, verbose
     return result
 
 
+def _stamp(history: Path) -> str | None:
+    """Changes whenever the browser writes to its history: size and time of the database and its journal."""
+    parts = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            st = os.stat(str(history) + suffix)
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except FileNotFoundError:
+            parts.append("-")
+        except OSError:
+            return None  # can't even look (no Full Disk Access) – reading reports that properly
+    return "|".join(parts)
+
+
 def sync(cfg: Config, store: Store, verbose: bool = True, force: bool = False,
          errors: list[str] | None = None) -> tuple[int, int]:
     """Read new visits from the chosen browsers since the last run. Returns (new links, searches).
@@ -212,6 +227,7 @@ def sync(cfg: Config, store: Store, verbose: bool = True, force: bool = False,
     fresh: dict[str, tuple[str, str, str, str, int]] = {}
     searches: list[tuple[str, str]] = []
     positions: dict[str, str] = {}
+    unchanged = 0
     problems: list[tuple[browsers.Browser, OSError | sqlite3.Error]] = []
     start = datetime.now() - timedelta(days=cfg.links_first_days)
     for b in browsers.selected(cfg):
@@ -220,6 +236,12 @@ def sync(cfg: Config, store: Store, verbose: bool = True, force: bool = False,
             problems.append((b, FileNotFoundError(f"{b.title} history not found: {src}")))
             continue
         key = f"{b.id}_last_visit"
+        # Nothing written to the history since the last read (browser closed, or simply not used)? Then there
+        # is nothing new in it either – no need to copy a database of many megabytes to find that out.
+        stamp = _stamp(src)
+        if stamp and stamp == store.get_meta(f"{b.id}_stamp") and store.get_meta(key):
+            unchanged += 1
+            continue
         since = b.position(store.get_meta(key), start)
         try:
             visits, terms = b.read(src, since)
@@ -246,6 +268,8 @@ def sync(cfg: Config, store: Store, verbose: bool = True, force: bool = False,
         for term, at in terms or []:
             searches.append((term, b.to_dt(at).isoformat(timespec="seconds")))
         positions[key] = str(max_visit)  # exactly as read: Chrome's 17-digit microseconds don't fit a float
+        if stamp:  # taken before reading: anything the browser wrote meanwhile makes the next stamp differ
+            positions[f"{b.id}_stamp"] = stamp
 
     messages = [f"{b.title} history: {e}" for b, e in problems]
     if errors is not None:
@@ -254,6 +278,11 @@ def sync(cfg: Config, store: Store, verbose: bool = True, force: bool = False,
     store.set_meta("links_blocked", ", ".join(blocked))
     store.commit()
     if not positions:
+        if unchanged:  # every readable browser is exactly as we left it
+            reclassify_missing(cfg, store, verbose=verbose)  # links left untagged by an earlier interruption
+            store.set_meta("chrome_last_run", now_iso())
+            store.commit()
+            return 0, 0
         if errors is None and problems:
             raise problems[0][1]
         return 0, 0

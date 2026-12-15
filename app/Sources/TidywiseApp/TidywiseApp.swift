@@ -6,6 +6,13 @@ struct TidywiseApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ViewState private var state = AppState()
 
+    init() {
+        if let problem = Paths.halfRedirected {
+            FileHandle.standardError.write(Data((problem + "\n").utf8))
+            exit(2)
+        }
+    }
+
     var body: some Scene {
         Window("Tidywise", id: "main") {
             ContentView()
@@ -28,6 +35,8 @@ struct TidywiseApp: App {
                 Button(state.aiEnabled ? "Turn AI off" : "Turn AI on") { state.setAIEnabled(!state.aiEnabled) }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                 Button("Open Tidywise folder") { state.openRoot() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Open Recent folder") { state.openRecentFolder() }.keyboardShortcut("r", modifiers: [.command, .shift])
+                Button("Find a file …") { state.page = .files }.keyboardShortcut("f").disabled(state.showSetup)
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings …") { state.page = .settings }.keyboardShortcut(",").disabled(state.showSetup)
@@ -64,8 +73,9 @@ struct MenuBarLabel: View {
             Image(systemName: !state.aiEnabled ? "moon.zzz" : (state.isBusy ? "brain.filled.head.profile" : "brain.head.profile"))
             if state.isWorking, let tps = state.lastCall?.tokensPerSecond {
                 Text("\(Int(tps)) tok/s").monospacedDigit()
-            } else if state.reviewCount > 0 {
-                Text("\(state.reviewCount)").monospacedDigit()
+            } else if state.attentionCount > 0 {
+                // What waits for a decision plus what was sorted since the menu was last opened.
+                Text("\(state.attentionCount)").monospacedDigit()
             }
         }
         // The icon is there from launch on – even when the main window stays closed.
@@ -109,6 +119,20 @@ enum MainWindow {
             hidden = false
             open?()
         }
+    }
+
+    /// Can anyone see it right now? Not when it is put away, fully covered or on another desktop.
+    static var isOnScreen: Bool {
+        guard let window, window.isVisible else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
+    /// For the test report: what the window says about itself.
+    static var facts: [String: Int] {
+        guard let window else { return ["window_exists": 0] }
+        return ["window_exists": 1, "window_is_visible": window.isVisible ? 1 : 0,
+                "window_unoccluded": window.occlusionState.contains(.visible) ? 1 : 0,
+                "window_on_active_space": window.isOnActiveSpace ? 1 : 0, "window_miniaturized": window.isMiniaturized ? 1 : 0]
     }
 
     static func hide() {
@@ -349,7 +373,7 @@ struct Toast: View {
                     .task(id: r) {
                         expanded = false
                         guard !r.failed else { return }
-                        try? await Task.sleep(for: .seconds(6))
+                        try? await Task.sleep(for: .seconds(r.followUp == nil ? 6 : 12))
                         if !Task.isCancelled, !expanded, state.result == r { state.result = nil }
                     }
             }
@@ -372,6 +396,9 @@ struct Toast: View {
                         .lineLimit(2)
                 }
                 Spacer(minLength: 12)
+                if let follow = r.followUp {
+                    Button(follow.title) { state.perform(follow) }.controlSize(.small)
+                }
                 if hasDetails {
                     Button(expanded ? "Less" : "Details") { expanded.toggle() }.buttonStyle(.link).font(.callout)
                 }
