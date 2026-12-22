@@ -116,7 +116,7 @@ def add_rule(cfg: Config, store: Store, domain: str, topic: str) -> tuple[Config
         if rule and rule.domain == config.clean_domain(domain) and (row["topic"], row["confidence"]) != (topic, 1.0):
             store.update_file(row["id"], topic=topic, confidence=1.0, new_topic=None)
             changed += 1
-    store.commit()
+    dismiss(store, "rules_dismissed", config.clean_domain(domain))  # removed again later, it isn't offered once more
     return cfg, changed
 
 

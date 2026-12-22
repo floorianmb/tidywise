@@ -199,6 +199,13 @@ class LearnTest(Base):
         learn.dismiss(self.store, "rules_dismissed", "power.example")
         self.assertEqual(learn.rule_suggestions(self.cfg, self.store), [])
 
+    def test_a_rule_the_person_removes_is_not_offered_again(self):
+        self._decide("power.example", "finance", "finance", "finance")
+        cfg, _ = learn.add_rule(self.cfg, self.store, "power.example", "finance")
+        cfg = learn.remove_rule(cfg, "power.example")
+        self.assertEqual(cfg.rules, [])
+        self.assertEqual(learn.rule_suggestions(cfg, self.store), [])
+
     def test_a_rule_beats_the_model_also_for_open_suggestions(self):
         self.answer = {"topic": "work", "confidence": 0.3}
         self.file("before.txt", site="my.power.example")
