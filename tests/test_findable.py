@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
         self.store.db.close()
         self.dir.cleanup()
 
-    def _classify(self, cfg, p):
+    def _classify(self, cfg, p, store=None):
         self.asked.append(p.name)
         return dict(ANSWER, source_url=None)
 
@@ -613,9 +613,9 @@ class ReviewFindingsTest(Base):
     def test_recent_tells_two_files_of_the_same_name_apart_by_topic_also_with_year_folders(self):
         self.cfg = dataclasses.replace(self.cfg, subfolders="year")
         self.cfg.ensure_dirs()
-        with mock.patch.object(organize, "classify", side_effect=lambda cfg, p: dict(ANSWER, topic="finance", source_url=None)):
+        with mock.patch.object(organize, "classify", side_effect=lambda cfg, p, store: dict(ANSWER, topic="finance", source_url=None)):
             self._sorted("scan.pdf")
-        with mock.patch.object(organize, "classify", side_effect=lambda cfg, p: dict(ANSWER, topic="travel", source_url=None)):
+        with mock.patch.object(organize, "classify", side_effect=lambda cfg, p, store: dict(ANSWER, topic="travel", source_url=None)):
             self._sorted("scan.pdf", self.desktop)
         render.render(self.cfg, self.store)
         self.assertEqual(sorted(p.name for p in self.cfg.recent_dir.iterdir()), ["scan (finance).pdf", "scan.pdf"])

@@ -89,6 +89,13 @@ struct GeneralSettings: View {
         }
 
         SettingsCard {
+            SettingToggle(symbol: "text.magnifyingglass", title: "Search inside files",
+                          on: "On: the text of sorted files is kept in Tidywise's database on this Mac, so you also find words inside them. Account and long ID numbers are left out.",
+                          off: "Off: the search only knows names, summaries, keywords and topics. No text from your files is stored.",
+                          isOn: Binding(get: { config.indexContent ?? true }, set: { config.indexContent = $0 }))
+        }
+
+        SettingsCard {
             SettingToggle(symbol: "link", title: "Browser history as a link collection",
                           on: "On: Pages you visit are collected by topic and can be found under “Links”. Everything stays on your Mac.",
                           off: "Off: Tidywise doesn't read your browser history.",

@@ -20,9 +20,12 @@ CREATE TABLE IF NOT EXISTS files(
     keywords TEXT,
     source_url TEXT,
     confidence REAL,
-    status TEXT NOT NULL,          -- planned | moved | kept (stays where it is) | undone (older installs)
+    status TEXT NOT NULL,          -- planned | moved | kept (stays where it is) | trashed | undone (older installs)
     classified_at TEXT,
-    moved_at TEXT
+    moved_at TEXT,
+    new_name TEXT,                 -- a better file name the model suggests; nothing is renamed without an OK
+    ino INTEGER,                   -- what a sorted file is on the disk (see locate.py): stays the same when
+    birth REAL                     -- the person renames or moves it in Finder
 );
 CREATE INDEX IF NOT EXISTS files_orig ON files(orig_path, status);
 CREATE TABLE IF NOT EXISTS links(
@@ -40,7 +43,39 @@ CREATE TABLE IF NOT EXISTS searches(
     PRIMARY KEY(term, at)
 );
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+-- What the person decided about a file's topic (see learn.py). One row per file: the last word counts.
+-- It outlives the file's entry (then file_id is NULL).
+CREATE TABLE IF NOT EXISTS decisions(
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER UNIQUE,
+    at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    domain TEXT,                   -- where the file was downloaded from
+    suggested TEXT,                -- what Tidywise had chosen
+    topic TEXT NOT NULL            -- what the person chose
+);
+-- Which version of a file is in the text index (see fulltext.py), also for files without any text.
+CREATE TABLE IF NOT EXISTS file_text_state(file_id INTEGER PRIMARY KEY, size INTEGER, mtime REAL);
+-- Checksums of files that have the same size as another one (see cleanup.py).
+CREATE TABLE IF NOT EXISTS checksums(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha256 TEXT NOT NULL);
+-- Files the person put in the Trash through Tidywise, to be able to take that back.
+CREATE TABLE IF NOT EXISTS trashed(
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    file_id INTEGER,               -- NULL for a loose file Tidywise had no entry for
+    status TEXT,                   -- the entry's status before
+    path TEXT NOT NULL,
+    trash_path TEXT NOT NULL,
+    ino INTEGER,
+    birth REAL
+);
 """
+
+# Columns that databases from before 0.6.0 don't have yet.
+ADDED_COLUMNS = {"new_name": "TEXT", "ino": "INTEGER", "birth": "REAL"}
+
+FULLTEXT = """CREATE VIRTUAL TABLE IF NOT EXISTS file_text
+              USING fts5(content, tokenize = "unicode61 remove_diacritics 2")"""
 
 
 def now_iso() -> str:
@@ -53,7 +88,30 @@ class Store:
         self.db = sqlite3.connect(path, timeout=60)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._add_columns()
+        self.has_fulltext = self._create_fulltext()
         self.log_path = path.with_name("moves.jsonl")
+
+    def _add_columns(self) -> None:
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(files)")}
+        for name, kind in ADDED_COLUMNS.items():
+            if name not in have:
+                try:
+                    self.db.execute(f"ALTER TABLE files ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):  # another run added it a moment ago
+                        raise
+        self.db.commit()
+
+    def _create_fulltext(self) -> bool:
+        try:
+            self.db.execute(FULLTEXT)
+            self.db.execute("SELECT rowid FROM file_text LIMIT 1")
+            return True
+        except sqlite3.OperationalError as e:
+            if "no such module" not in str(e):
+                raise
+            return False  # a Python whose SQLite was built without full-text search: everything else works
 
     def commit(self) -> None:
         self.db.commit()
@@ -73,10 +131,9 @@ class Store:
         ).fetchone()
 
     def drop_planned(self, orig_path: str | None = None) -> None:
-        if orig_path is None:
-            self.db.execute("DELETE FROM files WHERE status='planned'")
-        else:
-            self.db.execute("DELETE FROM files WHERE status='planned' AND orig_path=?", (orig_path,))
+        where, params = ("status='planned'", ()) if orig_path is None else ("status='planned' AND orig_path=?", (orig_path,))
+        self.db.execute(f"UPDATE decisions SET file_id=NULL WHERE file_id IN (SELECT id FROM files WHERE {where})", params)
+        self.db.execute(f"DELETE FROM files WHERE {where}", params)
 
     def add_planned(self, **f) -> int:
         f.setdefault("status", "planned")
@@ -98,7 +155,20 @@ class Store:
         return self.db.execute("SELECT * FROM files WHERE status='kept' ORDER BY id").fetchall()
 
     def drop_file(self, file_id: int) -> None:
+        self.db.execute("UPDATE decisions SET file_id=NULL WHERE file_id=?", (file_id,))
         self.db.execute("DELETE FROM files WHERE id=?", (file_id,))
+
+    # decisions
+    def add_decision(self, file_id: int | None, name: str, domain: str | None, suggested: str | None, topic: str) -> None:
+        """Remember what the person chose. For a file decided on before, only the topic changes."""
+        self.db.execute(
+            """INSERT INTO decisions(file_id, at, name, domain, suggested, topic) VALUES(?,?,?,?,?,?)
+               ON CONFLICT(file_id) DO UPDATE SET at=excluded.at, topic=excluded.topic""",
+            (file_id, now_iso(), name, domain, suggested, topic))
+
+    def decisions(self) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM decisions ORDER BY at DESC, id DESC").fetchall()
 
     def get_file(self, file_id: int) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()

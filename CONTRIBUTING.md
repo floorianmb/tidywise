@@ -44,4 +44,4 @@ TIDYWISE_CONFIG=/tmp/tidywise-demo/config.toml TIDYWISE_STATE_DIR=/tmp/tidywise-
 ## Opening an issue or PR
 
 - Check existing issues and Discussions before starting larger features.
-- Include tests for Python changes (`tests/`) and verify `app/build.sh` compiles cleanly for SwiftUI changes.
+- Include tests for Python changes (`tests/`) and verify `app/build.sh` compiles cleanly for SwiftUI changes. GitHub runs both for every pull request.

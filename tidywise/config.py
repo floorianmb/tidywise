@@ -61,6 +61,13 @@ class Topic:
 
 
 @dataclass(frozen=True)
+class Rule:
+    """Files downloaded from this website always get this topic."""
+    domain: str
+    topic: str
+
+
+@dataclass(frozen=True)
 class Config:
     root: Path
     watch: list[Path]
@@ -86,6 +93,9 @@ class Config:
     mcp_enabled: bool
     skip_extensions: list[str]
     topics: list[Topic]
+    rules: list[Rule] = field(default_factory=list)
+    suggest_names: bool = True
+    index_content: bool = True
     state_dir: Path = field(default_factory=lambda: STATE_DIR)
 
     @property
@@ -268,6 +278,7 @@ def _from_raw(raw: dict, *, strict: bool = False) -> Config:
             if url and not raw.get("allow_remote_llm") and not is_local_url(url):
                 raise ConfigError(f"“{key}” points to another computer. Tidywise only talks to a model on this Mac "
                                   "(127.0.0.1 or localhost) – unless you set allow_remote_llm = true.")
+    topics = _topics(raw.get("topics", []), strict=strict)
     return Config(
         root=root,
         watch=watch,
@@ -293,7 +304,10 @@ def _from_raw(raw: dict, *, strict: bool = False) -> Config:
         links_interval_minutes=int(number("links_interval_minutes", 60, 1, 24 * 60)),
         mcp_enabled=bool(raw.get("mcp_enabled", False)),
         skip_extensions=_extensions(raw.get("skip_extensions", [])),
-        topics=_topics(raw.get("topics", []), strict=strict),
+        topics=topics,
+        rules=_rules(raw.get("rules"), {t.slug for t in topics}, strict=strict),
+        suggest_names=bool(raw.get("suggest_names", True)),
+        index_content=bool(raw.get("index_content", True)),
     )
 
 
@@ -311,6 +325,31 @@ def is_local_url(url: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def clean_domain(text: str) -> str:
+    """“https://www.Example.com/bills” → “example.com”."""
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(text).strip().lower())
+    return re.split(r"[/?#:]", s, maxsplit=1)[0].removeprefix("www.").strip(".")
+
+
+def domain_matches(domain: str, rule: str) -> bool:
+    """A rule for “example.com” also covers “shop.example.com” – but not “notexample.com”."""
+    return domain == rule or domain.endswith("." + rule)
+
+
+def _rules(values, slugs: set[str], *, strict: bool) -> list[Rule]:
+    """One topic per website. A rule whose topic was removed goes with it."""
+    out: dict[str, Rule] = {}
+    for v in values if isinstance(values, list) else []:
+        domain = clean_domain(v.get("domain") or "") if isinstance(v, dict) else ""
+        if not re.fullmatch(r"[^\s.]+(\.[^\s.]+)+", domain):
+            if strict:
+                raise ConfigError(f"“{domain or v}” is not a website. A rule needs one like example.com.")
+            continue
+        if (topic := str(v.get("topic") or "")) in slugs:
+            out[domain] = Rule(domain, topic)
+    return list(out.values())
 
 
 def _browsers(values) -> list[str]:
@@ -440,6 +479,9 @@ def to_dict(cfg: Config, path: Path | None = None) -> dict:
         "skip_extensions": cfg.skip_extensions,
         "folder_names": {"topics": cfg.topics_dir.name, "days": cfg.days_dir.name, "private": cfg.private_dir.name,
                          "inbox": cfg.inbox_dir.name, "links": cfg.links_dir.name, "recent": cfg.recent_dir.name},
+        "suggest_names": cfg.suggest_names,
+        "index_content": cfg.index_content,
+        "rules": [{"domain": r.domain, "topic": r.topic} for r in cfg.rules],
         "topics": [{"slug": t.slug, "name": t.name, "description": t.description, "symbol": t.symbol, "color": t.color}
                    for t in cfg.topics],
     }
@@ -475,6 +517,11 @@ def to_toml(cfg: Config) -> str:
         f"interval_minutes = {cfg.interval_minutes}",
         "# Files with these extensions are never sorted.",
         f"skip_extensions = {_list(cfg.skip_extensions)}",
+        "# Suggest a better name for files called “scan_0043” or the like. Only ever a suggestion.",
+        f"suggest_names = {str(cfg.suggest_names).lower()}",
+        "# Keep the text of sorted files in Tidywise's database on this Mac, so that a search also finds words",
+        "# inside them. false deletes what is stored.",
+        f"index_content = {str(cfg.index_content).lower()}",
         "",
         "# The local AI model (name as in `ollama pull`) and the address of Ollama.",
         f"model = {_q(cfg.model)}",
@@ -508,6 +555,10 @@ def to_toml(cfg: Config) -> str:
     for t in cfg.topics:
         lines += ["[[topics]]", f"slug = {_q(t.slug)}", f"name = {_q(t.name)}", f"description = {_q(t.description)}",
                   f"symbol = {_q(t.symbol)}", f"color = {_q(t.color)}", ""]
+    if cfg.rules:
+        lines.append("# Files downloaded from these websites always get this topic.")
+    for r in cfg.rules:
+        lines += ["[[rules]]", f"domain = {_q(r.domain)}", f"topic = {_q(r.topic)}", ""]
     return "\n".join(lines)
 
 

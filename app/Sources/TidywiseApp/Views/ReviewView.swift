@@ -7,7 +7,9 @@ struct ReviewView: View {
 
     var body: some View {
         PageScroll("Review", subtitle: subtitle) {
-            if state.planned.isEmpty && state.inbox.isEmpty {
+            HintCards()
+
+            if state.planned.isEmpty && state.inbox.isEmpty && state.hints.isEmpty {
                 EmptyState(symbol: "checkmark", title: "Nothing to review",
                            text: "New loose files show up here\(state.config.minAgeMinutes < 1 ? "" : " once they've been unchanged for \(state.config.minAgeText)"). Last checked \(Format.relative(state.lastRun)).",
                            actionTitle: state.canScan ? "Check for new files" : nil) { state.scan() }
@@ -125,6 +127,7 @@ struct SuggestionCard: View {
                         TagChip(text: "Idea for a new topic: \(idea)")
                     }
                 }
+                NameSuggestion(file: file)
                 if state.config.autoApply {  // what happens if nobody clicks
                     Label(state.config.asksFirst((file.origPath as NSString).deletingLastPathComponent)
                             ? "Waits for your OK – \(file.originName) asks first"
@@ -166,6 +169,7 @@ struct InboxCard: View {
                 if let idea = file.newTopic, !idea.isEmpty {
                     TagChip(text: "Idea for a new topic: \(idea)").padding(.top, 2)
                 }
+                NameSuggestion(file: file).padding(.top, 2)
             }
             Spacer(minLength: 12)
             Button { state.reveal(file) } label: { Image(systemName: "folder") }

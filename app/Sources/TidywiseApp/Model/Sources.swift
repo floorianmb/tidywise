@@ -76,7 +76,8 @@ enum Sources {
                     origPath: r.string("orig_path") ?? "",
                     curPath: r.string("cur_path"),
                     movedAt: Format.date(r.string("moved_at")),
-                    classifiedAt: Format.date(r.string("classified_at"))
+                    classifiedAt: Format.date(r.string("classified_at")),
+                    newName: r.string("new_name")
                 )
             }
             s.calls = db.query("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 500").compactMap { r in
@@ -94,6 +95,24 @@ enum Sources {
             }
             return s
         } ?? FilesSnapshot()
+    }
+
+    /// Files with these words in their text: for each word the files it occurs in, and all of them with the best
+    /// match first. Empty if the text isn't stored (see `index_content`).
+    static func contentMatches(_ words: [String]) -> (perWord: [Set<Int>], ranked: [Int]) {
+        // Only letters and digits reach the query, so there is nothing in it to escape.
+        let queries = words.map { word in
+            let parts = word.split { !$0.isLetter && !$0.isNumber }
+            return parts.isEmpty ? nil : "\"\(parts.joined(separator: " "))\"*"
+        }
+        guard queries.contains(where: { $0 != nil }) else { return (words.map { _ in [] }, []) }
+        return withDatabase { db in
+            let ids = { (query: String, order: String) in
+                db.query("SELECT rowid AS id FROM file_text WHERE file_text MATCH '\(query)'\(order)").compactMap { $0.int("id") }
+            }
+            return (queries.map { $0.map { Set(ids($0, "")) } ?? [] },
+                    ids(queries.compactMap { $0 }.joined(separator: " OR "), " ORDER BY rank LIMIT 1000"))
+        } ?? (words.map { _ in [] }, [])
     }
 
     /// The link collection is by far the largest table – read separately, and only while someone can see it.

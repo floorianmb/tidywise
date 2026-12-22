@@ -43,7 +43,7 @@ struct FilesView: View {
         let total = all.reduce(0) { $0 + $1.files.count }
 
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader("Files", subtitle: "Everything Tidywise has sorted. Search by name, topic or the folder a file used to be in.")
+            PageHeader("Files", subtitle: "Everything Tidywise has sorted. Search by name, topic, the folder a file used to be in\(state.config.indexContent == false ? "" : " or words inside it").")
                 .padding(.horizontal, DS.pagePadding)
                 .padding(.top, DS.pagePadding)
 
@@ -61,7 +61,7 @@ struct FilesView: View {
         }
         .pageFill()
         .background(DS.page)
-        .searchable(text: $state.fileSearch, prompt: "Name, topic or the folder it was in")
+        .searchable(text: $state.fileSearch, prompt: state.config.indexContent == false ? "Name, topic or the folder it was in" : "Name, topic, old folder or words inside")
     }
 
     private func list(_ groups: [Group]) -> some View {
@@ -166,6 +166,7 @@ struct FileDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             header
+            NameSuggestion(file: file)
             actions
             if let idea = file.newTopic, !idea.isEmpty, file.isInInbox {
                 Notice(text: "The AI suggests a new topic: “\(idea)”. You can create new topics under Settings.",
