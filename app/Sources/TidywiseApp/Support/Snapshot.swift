@@ -35,6 +35,7 @@ enum Snapshot {
                 finish(settings)
                 return
             }
+            state.cleanup = sampleCleanup
             let real = (state.files, state.activity, state.ollamaUp, state.service)
 
             // `--snapshot <folder> Files Links` renders only the named pages (light) – for quick experiments.
@@ -127,6 +128,25 @@ enum Snapshot {
             }
             finish(settings)
         }
+    }
+
+    /// The demo's files exist only in the database, so there is nothing to compare – this is made up as well.
+    private static var sampleCleanup: CleanupReport {
+        func item(_ name: String, _ folder: String, _ size: Int64, days: Double, topic: String? = nil) -> CleanupReport.Item {
+            .init(path: "\(Paths.home.path)/\(folder)/\(name)", name: name, size: size,
+                  added: Date.now.addingTimeInterval(-days * 86400).timeIntervalSince1970, sorted: topic != nil, topic: topic)
+        }
+        return CleanupReport(
+            duplicates: [
+                [item("Lease_Linden_Street.pdf", "Tidywise/Topics/personal-documents", 2_400_000, days: 50, topic: "personal-documents"),
+                 item("Lease_Linden_Street (1).pdf", "Downloads", 2_400_000, days: 12),
+                 item("Lease copy.pdf", "Desktop", 2_400_000, days: 3)],
+                [item("Quarterly_report_Q3.pptx", "Tidywise/Topics/work", 1_100_000, days: 20, topic: "work"),
+                 item("Quarterly_report_Q3 (1).pptx", "Downloads", 1_100_000, days: 19)],
+            ],
+            installers: [item("Blender-4.4-macos-arm64.dmg", "Tidywise/Topics/software", 318_000_000, days: 64, topic: "software"),
+                         item("Printer_driver.pkg", "Downloads", 86_000_000, days: 41)],
+            bytes: 409_900_000)
     }
 
     private static func shootSettings(_ state: AppState, _ tab: SettingsTab, _ window: NSWindow, _ directory: URL, _ suffix: String) async {

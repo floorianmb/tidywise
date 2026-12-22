@@ -6,12 +6,13 @@ import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import assistants, chrome, config, llm, mcp, organize, render, service, telemetry
+from . import assistants, chrome, cleanup, config, extract, fulltext, learn, llm, mcp, organize, render, service, telemetry
 from .config import CONFIG_PATH, load, short_path
 from .store import Store
 
@@ -32,6 +33,10 @@ def print_plan(cfg, rows) -> None:
             target = f"_inbox (new: {r['new_topic']})"
         print(f"{r['id']:>4}  {target[:24]:<24} {(r['confidence'] or 0):>5.2f}  {_short(r['orig_path'])}")
         print(f"{'':>6}{r['summary']}")
+        if r["new_name"]:
+            print(f"{'':>6}Better name: {r['new_name']}   (take it: tidywise rename {r['id']})")
+        elif r["name"] != Path(r["orig_path"]).name:
+            print(f"{'':>6}Will be called: {r['name']}")
 
 
 def _check_llm(cfg) -> None:
@@ -44,6 +49,7 @@ def cmd_scan(cfg, store, args):
     _check_llm(cfg)
     with llm.released_after(cfg):
         rows = organize.plan(cfg, store, verbose=not args.quiet)
+    fulltext.update(cfg, store)
     render.render_if_changed(cfg, store)
     print_plan(cfg, rows)
     if rows:
@@ -114,10 +120,9 @@ def cmd_unkeep(cfg, store, args):
 
 def cmd_find(cfg, store, args):
     """Where did it go? Search the sorted files by name, content, topic or the folder they came from."""
-    words = [w.lower() for w in args.words]
     names = {t.slug: t.name for t in cfg.topics}
-    hits = []
-    for r in reversed(store.moved()):  # newest first
+
+    def about(r) -> str:
         # The folder it came from and the folder it sits in now – without the destination's own path, or
         # “downloads” would match every file of an archive that lives in ~/Downloads/Tidywise.
         here = Path(r["cur_path"]).parent
@@ -125,23 +130,145 @@ def cmd_find(cfg, store, args):
             now_in = str(here.relative_to(cfg.topics_dir))  # “finance”, “finance/2026”
         except ValueError:
             now_in = "inbox" if here == cfg.inbox_dir else ""
-        hay = " ".join(str(v or "") for v in (r["name"], r["summary"], r["keywords"], r["topic"], names.get(r["topic"]),
-                                              Path(r["orig_path"]).parent.name, now_in)).lower()
-        if all(w in hay for w in words):
-            hits.append(r)
+        return " ".join(str(v or "") for v in (r["summary"], r["keywords"], r["topic"], names.get(r["topic"]),
+                                               Path(r["orig_path"]).parent.name, now_in))
+
+    organize.follow_moved(cfg, store)
+    hits = fulltext.search(store.db, list(reversed(store.moved())), args.words, about)  # newest first
     if not hits:
         sys.exit(f"Nothing sorted matches “{' '.join(args.words)}”.")
-    for r in hits[:args.limit]:
+    for r, in_text in hits[:args.limit]:
         inbox = Path(r["cur_path"]).parent == cfg.inbox_dir
         gone = "" if Path(r["cur_path"]).exists() else "   (no longer there)"
         print(f"{r['id']:>4}  {r['name']}")
         print(f"{'':>6}{'inbox' if inbox else names.get(r['topic'], r['topic'])} · sorted {(r['moved_at'] or '')[:10]}"
-              f" · came from {_short(str(Path(r['orig_path']).parent))}")
+              f" · came from {_short(str(Path(r['orig_path']).parent))}"
+              f"{' · found in its text' if in_text else ''}")
         print(f"{'':>6}{_short(r['cur_path'])}{gone}")
     if len(hits) > args.limit:
         print(f"… {len(hits) - args.limit} more. Narrow it down, or: tidywise find {' '.join(args.words)} --limit {len(hits)}")
     if args.reveal:
-        subprocess.run(["/usr/bin/open", "-R", hits[0]["cur_path"]], check=False)
+        subprocess.run(["/usr/bin/open", "-R", hits[0][0]["cur_path"]], check=False)
+
+
+def cmd_rename(cfg, store, args):
+    if args.dismiss:
+        store.update_file(args.id, new_name=None)
+        store.commit()
+        print(f"No. {args.id} keeps its name.")
+        return
+    name = organize.rename(cfg, store, args.id, " ".join(args.name) or None, back=args.back)
+    render.render_if_changed(cfg, store)
+    planned = store.get_file(args.id)["status"] == "planned"
+    print(f"No. {args.id} {'will be' if planned else 'is now'} called “{name}”.")
+
+
+def cmd_rules(cfg, store, args):
+    """Websites whose files always get the same topic."""
+    if args.action in ("add", "remove", "dismiss") and not args.domain:
+        sys.exit(f"Which website? tidywise rules {args.action} example.com{' finance' if args.action == 'add' else ''}")
+    if args.action == "add":
+        if args.topic not in cfg.slugs:
+            sys.exit(f"Which topic? Available: {', '.join(cfg.slugs)}")
+        cfg, changed = learn.add_rule(cfg, store, args.domain, args.topic)
+        print(f"Files from {config.clean_domain(args.domain)} now always go to {cfg.topic(args.topic).name}."
+              + (f" {changed} open suggestion(s) changed." if changed else ""))
+    elif args.action == "remove":
+        cfg = learn.remove_rule(cfg, args.domain)
+        print(f"Rule for {config.clean_domain(args.domain)} removed.")
+    elif args.action == "dismiss":
+        learn.dismiss(store, "rules_dismissed", config.clean_domain(args.domain))
+        print("Tidywise won't offer this rule again.")
+    else:
+        for r in cfg.rules:
+            print(f"{r.domain:<32} → {r.topic}")
+        for s in learn.rule_suggestions(cfg, store):
+            print(f"{s['domain']:<32} → {s['topic']}?  You chose this {s['count']} times. "
+                  f"Make it a rule: tidywise rules add {s['domain']} {s['topic']}")
+        if not cfg.rules:
+            print("No rules yet. Make one: tidywise rules add example.com <topic>")
+    return cfg
+
+
+def cmd_topic(cfg, store, args):
+    """New topics: the ones the AI proposes, and creating one."""
+    name = " ".join(args.name)
+    if args.action in ("add", "dismiss") and not name:
+        sys.exit(f"Which topic? tidywise topic {args.action} \"Housing\"")
+    if args.action == "add":
+        ids = [int(n) for n in (args.files or "").replace(",", " ").split()]
+        if missing := [i for i in ids if not store.get_file(i)]:
+            sys.exit(f"No file with no. {missing[0]}")
+        cfg, slug = learn.create_topic(cfg, name, args.description or "")
+        cfg.ensure_dirs()
+        done = 0
+        for file_id in ids:
+            try:
+                organize.set_topic(cfg, store, file_id, slug)
+                done += 1
+            except SystemExit as e:  # one that vanished meanwhile is no reason to leave the others behind
+                print(f"  ! {e}")
+        render.render(cfg, store)
+        print(f"Topic “{cfg.topic(slug).name}” created." + (f" {done} file(s) assigned to it." if ids else ""))
+    elif args.action == "dismiss":
+        learn.dismiss(store, "topics_dismissed", name)
+        print("Tidywise won't offer this topic again.")
+    else:
+        for t in cfg.topics:
+            print(f"{t.slug:<28} {t.name}")
+        for s in learn.topic_suggestions(cfg, store):
+            print(f"\nNew? {s['name']} – {len(s['ids'])} files: {', '.join(s['files'][:4])}\n"
+                  f"  tidywise topic add \"{s['name']}\" --files {','.join(map(str, s['ids']))}")
+    return cfg
+
+
+def cmd_cleanup(cfg, store, args):
+    """Show duplicates and old installers. Changes nothing."""
+    rep = cleanup.report(cfg, store)
+    if args.as_json:
+        print(json.dumps(cleanup.to_dict(cfg, rep), ensure_ascii=False))
+        return
+    size = extract.human_size
+    for group in rep.duplicates:
+        print(f"\nThe same file {len(group)} times ({size(group[0].size)} each):")
+        for i, f in enumerate(group):
+            print(f"  {'keep ' if i == 0 else 'extra'}  {_short(str(f.path))}")
+    if rep.installers:
+        print(f"\nInstallers older than {cleanup.OLD_AFTER_DAYS} days:")
+        for f in rep.installers:
+            print(f"  {size(f.size):>8}  {_short(str(f.path))}")
+    if rep.duplicates or rep.installers:
+        print(f"\nUp to {size(rep.bytes)} to gain. Put files in the Trash: tidywise trash <path> …")
+    else:
+        print("Nothing to clean up: no duplicates, no old installers.")
+
+
+def cmd_trash(cfg, store, args):
+    ids = cleanup.trash(cfg, store, args.paths)
+    render.render_if_changed(cfg, store)
+    if not ids:
+        sys.exit("Nothing was moved to the Trash.")
+    if args.as_json:
+        print(json.dumps({"ids": ids}))
+    else:
+        print(f"{len(ids)} file(s) moved to the Trash. Take back: tidywise restore {' '.join(map(str, ids))}")
+
+
+def cmd_restore(cfg, store, args):
+    paths = cleanup.restore(store, args.ids)
+    for path in paths:
+        print(f"  {_short(path)}")
+    render.render_if_changed(cfg, store)
+    if not paths:
+        sys.exit("Nothing was taken out of the Trash.")
+    print(f"{len(paths)} file(s) are back where they were.")
+
+
+def cmd_locate(cfg, store, args):
+    """Note where sorted files are now that were renamed or moved in Finder."""
+    cleanup.notice_restored(store)
+    organize.follow_moved(cfg, store)
+    render.render_if_changed(cfg, store)
 
 
 def cmd_links(cfg, store, args):
@@ -258,7 +385,10 @@ def cmd_config(args) -> None:
         sys.exit(str(e))
     except json.JSONDecodeError as e:
         sys.exit(f"Not valid JSON: {e}")
-    data = config.to_dict(load())
+    cfg = load()
+    if args.action in ("save", "set") and not cfg.index_content and cfg.db_path.exists():
+        _forget_content(cfg)
+    data = config.to_dict(cfg)
     if args.as_json:
         print(json.dumps(data, ensure_ascii=False))
         return
@@ -273,6 +403,16 @@ def cmd_config(args) -> None:
             value = ", ".join(_short(str(v)) for v in value)
         print(f"{key:<24} {_short(str(value)) if isinstance(value, str) else value}")
     print(f"{'topics':<24} {', '.join(t['slug'] for t in data['topics'])}")
+
+
+def _forget_content(cfg) -> None:
+    """The person doesn't want the text of their files stored: delete it now, not at the next run."""
+    try:
+        store = Store(cfg.db_path)
+        fulltext.clear(store)
+        store.db.close()
+    except sqlite3.OperationalError as e:  # a run is writing right now – the next one deletes it
+        print(f"The stored text is deleted with the next run ({e}).", file=sys.stderr)
 
 
 def cmd_service(args) -> None:
@@ -359,8 +499,13 @@ def cmd_agent(cfg, store, args):
     _trim_log()
     print(f"--- {datetime.now():%Y-%m-%d %H:%M:%S}")
     ok, msg = llm.available(cfg)
+    cleanup.notice_restored(store)
     if not ok:
         print(msg)
+        # Without the AI nothing new is sorted, but what is there still stays findable.
+        organize.follow_moved(cfg, store)
+        fulltext.update(cfg, store)
+        render.render_if_changed(cfg, store)
         return
     with llm.released_after(cfg):  # a run that loaded the model gives the memory back right away
         rows = organize.plan(cfg, store, verbose=False)
@@ -379,6 +524,7 @@ def cmd_agent(cfg, store, args):
                 print(f"  {new} new links")
             for e in errors:  # e.g. “Safari history: [Errno 1] Operation not permitted: …” – the app looks for this
                 print(f"  {e}")
+    fulltext.update(cfg, store)
     render.render_if_changed(cfg, store)  # most runs find nothing new – then nothing is rewritten either
     store.set_meta("agent_last_run", datetime.now().isoformat(timespec="seconds"))
     store.commit()
@@ -409,6 +555,28 @@ def main(argv=None) -> None:
     p.add_argument("words", nargs="+")
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--reveal", action="store_true", help="show the best match in Finder")
+    p = sub.add_parser("rename", help="give a file the suggested name, or one of your own")
+    p.add_argument("id", type=int)
+    p.add_argument("name", nargs="*", help="the new name (without it: the suggested one)")
+    p.add_argument("--back", action="store_true", help="return to the name the file came with")
+    p.add_argument("--dismiss", action="store_true", help="forget the suggested name")
+    p = sub.add_parser("rules", help="websites whose files always get the same topic (tidywise rules add example.com finance)")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "dismiss"])
+    p.add_argument("domain", nargs="?")
+    p.add_argument("topic", nargs="?")
+    p = sub.add_parser("topic", help="list topics and the new ones the AI proposes, or create one")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "add", "dismiss"])
+    p.add_argument("name", nargs="*")
+    p.add_argument("--description", help="what belongs there – the AI reads it")
+    p.add_argument("--files", help="numbers of files that get the new topic right away, e.g. 3,7,9")
+    p = sub.add_parser("cleanup", help="show files that exist twice and old installers (changes nothing)")
+    p.add_argument("--as-json", action="store_true", help="print the result as JSON (for the app)")
+    p = sub.add_parser("trash", help="put duplicates or old installers in the Trash – never the last copy")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--as-json", action="store_true", help="print the result as JSON (for the app)")
+    p = sub.add_parser("restore", help="take files out of the Trash again (numbers as `tidywise trash` showed them)")
+    p.add_argument("ids", nargs="+", type=int)
+    sub.add_parser("locate", help="find sorted files again that were renamed or moved in Finder")
     p = sub.add_parser("links", help="read the browser history now")
     p.add_argument("-q", "--quiet", action="store_true")
     p = sub.add_parser("relink", help="clean links and re-sort them (default: only the catch-all topic)")
@@ -448,11 +616,17 @@ def main(argv=None) -> None:
     cfg = load()
     cfg.ensure_dirs()
     store = Store(cfg.db_path)
-    lock = run_lock(cfg, wait=True) if args.cmd in ("scan", "apply", "links", "relink", "set", "undo", "keep", "unkeep") else None
+    locked = args.cmd in LOCKED and getattr(args, "action", None) != "list"  # looking is always possible
+    lock = run_lock(cfg, wait=True) if locked else None
     try:
-        _dispatch(args, cfg, store)
+        cfg = _dispatch(args, cfg, store) or cfg  # some commands change the settings
+        if locked or args.cmd in ("agent", "locate"):
+            learn.refresh_hints(cfg, store)
     finally:
         telemetry.clear_activity(cfg)
+        store.db.close()
+        if lock:
+            lock.close()
 
 
 def _on_sigterm(signum, frame) -> None:
@@ -460,10 +634,17 @@ def _on_sigterm(signum, frame) -> None:
     raise SystemExit(128 + signum)
 
 
-def _dispatch(args, cfg, store) -> None:
-    {
+# Commands that move files or use the model wait until a run in progress is finished.
+LOCKED = ("scan", "apply", "links", "relink", "set", "undo", "keep", "unkeep", "rename", "rules", "topic", "trash",
+          "restore")
+
+
+def _dispatch(args, cfg, store) -> config.Config | None:
+    return {
         "scan": cmd_scan, "apply": cmd_apply, "set": cmd_set, "undo": cmd_undo, "links": cmd_links,
         "keep": cmd_keep, "unkeep": cmd_unkeep, "find": cmd_find,
+        "rename": cmd_rename, "rules": cmd_rules, "topic": cmd_topic, "cleanup": cmd_cleanup, "trash": cmd_trash,
+        "restore": cmd_restore, "locate": cmd_locate,
         "render": cmd_render, "status": cmd_status, "agent": cmd_agent, "relink": cmd_relink,
     }[args.cmd](cfg, store, args)
 

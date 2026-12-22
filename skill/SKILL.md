@@ -30,7 +30,7 @@ The archive is maintained by a local background service (`tidywise`, a local mod
 
 ## Useful commands
 - `tidywise status` – state, open suggestions
-- `tidywise find <words>` – where a sorted file is now and where it came from (name, content, topic, old folder)
+- `tidywise find <words>` – where a sorted file is now and where it came from (name, summary, topic, old folder, words inside the file)
 - `tidywise scan` – classify new loose files (suggestions only)
 - `tidywise links` – read the browser history now (only if the user has turned the link collection on)
 - `tidywise config` – settings: destination folder, watched folders, topics

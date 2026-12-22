@@ -82,7 +82,7 @@ class OrganizeTest(unittest.TestCase):
         b.write_text("beta")
         calls = []
 
-        def fake_classify(cfg, p):
+        def fake_classify(cfg, p, store):
             calls.append(p.name)
             if p.name == "a.txt":
                 a.unlink()

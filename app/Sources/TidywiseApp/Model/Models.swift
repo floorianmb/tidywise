@@ -48,12 +48,21 @@ struct TidywiseConfig: Codable, Equatable {
     var mcpEnabled = false
     var skipExtensions: [String] = []
     var topics: [Topic] = []
+    /// Websites whose files always get the same topic. This and the next two are optional so that a CLI
+    /// without these settings still decodes; nil is not sent, so the CLI keeps its value.
+    var rules: [TopicRule]?
+    /// Suggest a better name for files called “scan_0043”.
+    var suggestNames: Bool?
+    /// Keep the text of sorted files in the local database, so that the search finds words inside them.
+    var indexContent: Bool?
     /// Names of the folders inside the destination ("topics", "days", "private", "inbox", "links").
     /// Older installs keep their German names (Themen, Tage, _privat).
     var folderNames: [String: String] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case exists, watch, model, profile, subfolders, topics
+        case exists, watch, model, profile, subfolders, topics, rules
+        case suggestNames = "suggest_names"
+        case indexContent = "index_content"
         case folderNames = "folder_names"
         case summaryLanguage = "summary_language"
         case mcpEnabled = "mcp_enabled"
@@ -163,6 +172,8 @@ struct FileItem: Identifiable, Hashable {
     let curPath: String?
     let movedAt: Date?
     let classifiedAt: Date?
+    /// A better name the AI suggests; nil if there is none or it was taken.
+    var newName: String?
 
     /// Asked for every row on every redraw – plain string work instead of taking the path apart as a URL.
     var isInInbox: Bool {
@@ -171,6 +182,8 @@ struct FileItem: Identifiable, Hashable {
     }
     /// “Downloads”, “Desktop” … – the folder the file was in before Tidywise touched it.
     var originName: String { Paths.folderName(of: origPath) }
+    /// The name the file came with.
+    var originalName: String { (origPath as NSString).lastPathComponent }
     var currentURL: URL { URL(fileURLWithPath: curPath ?? origPath) }
     var ext: String { (name as NSString).pathExtension.lowercased() }
 }

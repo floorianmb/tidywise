@@ -19,6 +19,11 @@ clear cases on its own). No account, no cloud, and every move can be undone.
   everything that was sorted and the files moved most recently, one click from Finder. A `Recent/` folder holds
   shortcuts to the last two weeks. Downloads can wait a week – or ask first – while the Desktop is tidied
   after an hour, and *Leave here* keeps a file where it is for good.
+- **Learns from you:** correct a topic and similar files follow. After three equal choices for one website Tidywise
+  offers a rule, and when several files don't fit anywhere it offers a new topic. Files called `scan_0043.pdf` get
+  a better name suggested.
+- **Cleans up when you say so:** shows files you have twice and old installers – they go to the Trash only when you
+  click, and never the last copy.
 - **Searchable for AI assistants:** connect Claude Code, Codex, OpenCode, Cursor, Windsurf, Zed or Claude Desktop with one
   click (or anything else that speaks MCP) and ask "what did I save about …?". Read-only, and only while the app is open.
 
@@ -125,11 +130,11 @@ Everything can be changed later under **Settings** (⌘,). Every change applies 
 | Section | What you set there |
 |---|---|
 | **Folders** | Which folders Tidywise looks in · how long each one waits, or whether it asks before moving · the destination folder · subfolders by year or month |
-| **Rules** | How long a file has to sit · move automatically · how careful the AI is · how often to check · file types that are never touched |
+| **Rules** | How long a file has to sit · move automatically · how careful the AI is · how often to check · suggest better names · file types that are never touched · websites whose files always get the same topic |
 | **Topics** | Name, description, icon and color of each topic. The AI reads the description – the more specific, the better |
 | **AI model** | Choose and download a model · the language of summaries · a sentence about you that helps with sorting |
 | **Assistants** | Let AI assistants search the archive · connect Claude Code, Codex, OpenCode, Cursor, Windsurf, Zed or Claude Desktop |
-| **General** | Start at login · automation · a notification when files are moved · browser history (Chrome, Safari, Firefox, Arc, Brave, Vivaldi, Edge) as a link collection · check for updates |
+| **General** | Start at login · automation · a notification when files are moved · search inside files · browser history (Chrome, Safari, Firefox, Arc, Brave, Vivaldi, Edge) as a link collection · check for updates |
 
 | | |
 |---|---|
@@ -166,6 +171,15 @@ Tidywise/                    (default: ~/Downloads/Tidywise – you choose)
   was – Tidywise doesn't suggest it again. The same goes for *Leave here* on a suggestion (`tidywise keep`);
   *Let Tidywise sort it* (`tidywise unkeep`) takes that back. A file Tidywise hasn't got to yet can be left
   alone too: drop it on the Review page, or `tidywise keep <path>` – it is then never read either.
+- Rename or move sorted files in Finder as you like: Tidywise finds them again on the same drive. Drag one into
+  another topic's folder and it counts as a correction; drag it back into a folder Tidywise looks in and it stays
+  there. Files moved to `_private/` or the Trash are not followed.
+- A better name is only ever a suggestion, and *Put back* also brings the old name back.
+- Duplicates are compared byte by byte right before one goes to the Trash, and one copy always stays. Files you
+  told Tidywise to leave alone are not looked at. *Undo* takes files out of the Trash again.
+- So that you can search for words inside your files, the text of sorted files is kept in Tidywise's database on
+  this Mac (without IBANs and long ID numbers). *Settings → General → Search inside files* turns that off and
+  deletes the stored text. Assistants learn that a file matches, not what it says.
 - The AI is told not to write ID, account or similar numbers into summaries.
 - **Nothing leaves your Mac.** Tidywise only talks to a model server on this Mac (Ollama, or the server you
   chose) – an address on another computer is refused unless you set `allow_remote_llm = true`. It needs the
@@ -209,7 +223,13 @@ tidywise scan                    # classify loose files, suggestions only
 tidywise set 12 finance          # set the topic for no. 12 (also after it was moved)
 tidywise apply                   # carry out the suggestions (or: tidywise apply 3 7 9)
 tidywise undo --last 5           # put back the last 5 moves (or --all, or numbers) – they then stay put
-tidywise find invoice downloads  # where did it go? name, content, topic or the folder it came from
+tidywise find invoice downloads  # where did it go? name, topic, the folder it came from or words inside it
+tidywise rename 12               # take the suggested name (or: tidywise rename 12 "New name"; --back for the old one)
+tidywise rules                   # websites whose files always get one topic, and rules worth making
+tidywise rules add example.com finance
+tidywise topic                   # topics, and new ones the AI proposes (tidywise topic add "Housing" --files 3,7,9)
+tidywise cleanup                 # files that exist twice and old installers – only shows them
+tidywise trash <path>            # put one of those in the Trash (tidywise restore <no.> takes it back)
 tidywise keep 12                 # leave no. 12 where it is for good (tidywise unkeep 12 takes that back)
 tidywise keep ~/Downloads/draft.pdf   # the same for a file Tidywise hasn't looked at yet
 tidywise config set ask_first "~/Downloads"   # suggest only – nothing leaves Downloads without your OK
@@ -275,6 +295,11 @@ Two parts, one interface: the app reads the database and calls the CLI for every
 tidywise/                 Python: the actual work
   config.py             read, validate and write settings (the only place that knows the file format)
   organize.py           find loose files, classify, move, put back
+  learn.py              corrections as examples, rules for websites, new topics
+  names.py              better names for files called “scan_0043”
+  locate.py             find sorted files again that were renamed or moved in Finder
+  fulltext.py           the text of sorted files, and ranking search results
+  cleanup.py            duplicates, old installers, Trash
   extract.py            text excerpt, image and download source of a file
   llm.py                talking to the model (Ollama or an OpenAI-style local server)
   chrome.py             browser history as a link collection (filtering, sorting)
@@ -288,7 +313,7 @@ tidywise/                 Python: the actual work
 app/Sources/TidywiseApp/  SwiftUI app
   Model/                state (AppState), keeping it current (AppState+Refresh), model catalog, Ollama
   Support/              Backend (finds the CLI), ConfigStore (talks to it), paths, database, Updater
-  Views/                Home, Review, Files, Links, System
+  Views/                Home, Review, Files, Links, Clean up, System
   Views/Settings/       one file per settings section
   Views/Setup/          setup – uses the same building blocks as the settings
 ```
@@ -300,6 +325,7 @@ Common changes:
 | different default topics | `tidywise/default_config.toml` |
 | another model to choose from | `app/Sources/TidywiseApp/Model/ModelCatalog.swift` |
 | a new setting | `tidywise/config.py` (field, `to_dict`, `to_toml`) → `Models.swift` (`TidywiseConfig`) → the matching section under `Views/Settings/` |
+| when a rule or a new topic is offered | `RULE_AFTER` and `TOPIC_AFTER` in `tidywise/learn.py` |
 | different instructions for the AI | `SYSTEM` in `tidywise/organize.py` and `tidywise/chrome.py` |
 | one-click connect for another assistant | an entry in `CLIENTS` in `tidywise/assistants.py` |
 | another tool for assistants | `TOOLS` and `HANDLERS` in `tidywise/mcp.py` |

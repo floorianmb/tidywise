@@ -56,6 +56,11 @@ struct RuleSettings: View {
                     .labelsHidden()
                     .fixedSize()
                 }
+                Divider()
+                SettingToggle(symbol: "character.cursor.ibeam", title: "Suggest better names",
+                              on: "On: for files called “scan_0043” or “document (3)” the AI suggests a name that says something. Nothing is renamed until you click.",
+                              off: "Off: files keep the names they came with.",
+                              isOn: Binding(get: { config.suggestNames ?? true }, set: { config.suggestNames = $0 }))
             }
             Divider()
             SettingRow("nosign", "File types to skip",
@@ -69,6 +74,36 @@ struct RuleSettings: View {
         .onAppear { extensions = config.skipExtensions.joined(separator: ", ") }
         .onChange(of: config.skipExtensions) { extensions = config.skipExtensions.joined(separator: ", ") }
         .onDisappear(perform: commitExtensions)
+
+        if showsInterval { websiteRules }
+    }
+
+    /// Rules come from the Review page: Tidywise offers one after you have made the same choice three times.
+    private var websiteRules: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            CardTitle(title: "Always the same topic", systemImage: "arrow.triangle.branch")
+            Text((config.rules ?? []).isEmpty
+                 ? "When you have put three files from one website into the same topic, Tidywise offers to always do that. The rules you accept are listed here."
+                 : "Files downloaded from these websites always get this topic.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(config.rules ?? []) { rule in
+                HStack(spacing: 10) {
+                    Text(rule.domain).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "arrow.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    TopicPill(slug: rule.topic, name: config.topicName(rule.topic))
+                    Spacer(minLength: 12)
+                    Button { config.rules?.removeAll { $0.id == rule.id } } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                        .help("Remove the rule for \(rule.domain)")
+                        .accessibilityLabel("Remove the rule for \(rule.domain)")
+                }
+                .hoverHighlight()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
     /// If the configuration holds a value the list doesn't know (entered by hand), it stays selectable.

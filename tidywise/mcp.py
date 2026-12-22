@@ -5,7 +5,7 @@ port and nothing to authenticate. It reads the database only – it never moves 
 only answers while the Tidywise app is open and the user has allowed it in the app's settings.
 
 Built to cost little: two tools with short descriptions, answers as compact text lines with a cap,
-no third-party imports, one read-only SQLite query per call.
+no third-party imports, read-only SQLite queries.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, fulltext, locate
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LIMIT = 50
@@ -32,7 +32,7 @@ INSTRUCTIONS = (
 TOOLS = [
     {
         "name": "search",
-        "description": "The user's sorted files, pages read and web searches, newest first – by words, recent days or both.",
+        "description": "The user's sorted files (also by words in their text), pages read and web searches – by words, recent days or both.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -111,15 +111,27 @@ def _is_inbox(cur_path: str | None) -> bool:
     return bool(cur_path) and Path(cur_path).parent.name == "_inbox"
 
 
-def _file_line(r: sqlite3.Row) -> str:
+def _found_at(cfg: config.Config, r: sqlite3.Row) -> str | None:
+    """Where the file is – also if the person has renamed or moved it since the last run noted its place."""
     path = r["cur_path"]
-    inbox = _is_inbox(path)
-    keywords = f" [{r['keywords']}]" if r["keywords"] else ""
     try:
-        available = bool(path) and Path(path).is_file()
+        if path and Path(path).is_file():
+            return path
     except OSError:
-        available = False
-    location = f" → {_short(path)}" if available else " (file unavailable at its indexed location)"
+        return None
+    if "ino" not in r.keys():  # a database no run of this version has opened yet
+        return None
+    now_at = locate.follow(cfg, r["ino"], r["birth"])
+    return str(now_at) if now_at else None
+
+
+def _file_line(cfg: config.Config, r: sqlite3.Row, in_text: bool = False) -> str:
+    path = _found_at(cfg, r)
+    inbox = _is_inbox(r["cur_path"])
+    keywords = f" [{r['keywords']}]" if r["keywords"] else ""
+    location = f" → {_short(path)}" if path else " (file unavailable at its indexed location)"
+    if in_text:
+        location = " (found in its text)" + location
     return (f"#{r['id']} {'inbox' if inbox else r['topic']} · {(r['moved_at'] or '')[:10]} · {r['name']} — "
             f"{r['summary']}{keywords}{location}")
 
@@ -158,15 +170,15 @@ def tool_search(cfg: config.Config, con: sqlite3.Connection, args: dict) -> str:
     inbox = topic in ("_inbox", "inbox")
     out: list[str] = []
     if kind in ("all", "files"):
-        where, params = _where("name || ' ' || coalesce(summary,'') || ' ' || coalesce(keywords,'')", words,
-                               "moved_at", since)
+        where, params = _where("", [], "moved_at", since)
         if inbox:
             where += " AND coalesce(cur_path,'') LIKE '%/_inbox/%'"
         elif topic:
             where, params = where + " AND topic = ? AND coalesce(cur_path,'') NOT LIKE '%/_inbox/%'", params + [topic]
-        rows = con.execute(f"SELECT * FROM files WHERE status='moved' AND {where} ORDER BY moved_at DESC LIMIT ?",
-                           (*params, limit + 1)).fetchall()
-        out += _section("Files", [_file_line(r) for r in rows], limit)
+        rows = con.execute(f"SELECT * FROM files WHERE status='moved' AND {where} ORDER BY moved_at DESC, id DESC",
+                           params).fetchall()
+        hits = fulltext.search(con, rows, words, lambda r: f"{r['summary'] or ''} {r['keywords'] or ''}")
+        out += _section("Files", [_file_line(cfg, r, in_text) for r, in_text in hits[:limit + 1]], limit)
     if kind in ("all", "links") and not inbox:
         where, params = _where("coalesce(title,'') || ' ' || coalesce(domain,'') || ' ' || url", words,
                                "last_visit", since)

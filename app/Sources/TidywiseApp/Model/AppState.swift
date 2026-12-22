@@ -9,6 +9,7 @@ enum Page: String, CaseIterable, Identifiable {
     case review = "Review"
     case files = "Files"
     case links = "Links"
+    case cleanup = "Clean up"
     case system = "System"
     case settings = "Settings"
     var id: String { rawValue }
@@ -19,6 +20,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .review: "checklist"
         case .files: "folder"
         case .links: "link"
+        case .cleanup: "trash"
         case .system: "waveform.path.ecg"
         case .settings: "gearshape"
         }
@@ -115,6 +117,12 @@ final class AppState {
     var searches: [SearchItem] = []
     var calls: [LLMCall] = []
     var meta: [String: String] = [:]
+    /// Rules and new topics Tidywise can offer.
+    var hints = Hints()
+    /// Duplicates and old installers, as of the last look (nil: not looked yet).
+    var cleanup: CleanupReport?
+    var cleanupBusy = false
+    var cleanupError: String?
 
     // Live state
     var activity: Activity?
@@ -190,6 +198,8 @@ final class AppState {
     /// How often the loop looked and how often it had to read – written to a file in test mode (`writeTestReport`).
     @ObservationIgnored var work: [String: Int] = [:]
     @ObservationIgnored var haystacks: [Int: String]?
+    /// The last search inside the files – views ask for the same one several times while drawing.
+    @ObservationIgnored var contentSearch: (words: [String], perWord: [Set<Int>], ranked: [Int])?
 
     // MARK: Derived values
 
@@ -337,10 +347,12 @@ final class AppState {
         kept = all.filter { $0.status == "kept" }
         movedByDate = moved.sorted { ($0.movedAt ?? .distantPast) > ($1.movedAt ?? .distantPast) }
         haystacks = nil
+        contentSearch = nil
     }
 
-    /// “Where did it go?” Every word has to appear somewhere: in the name, the summary, the keywords, the topic
-    /// or the folder the file came from. Sorted files first (newest first), then the ones still in their folder.
+    /// “Where did it go?” Every word has to appear somewhere: in the name, the summary, the keywords, the topic,
+    /// the folder the file came from – or in its text. Sorted files first (newest first), then the ones still in
+    /// their folder, then files where only the text matches (best match first).
     func find(_ text: String, limit: Int = .max, sortedOnly: Bool = false) -> [FileItem] {
         let words = Self.fold(text).split(separator: " ")
         guard !words.isEmpty else { return [] }
@@ -354,9 +366,26 @@ final class AppState {
         for f in movedByDate + (sortedOnly ? [] : planned + kept) {
             guard let hay = haystacks?[f.id], words.allSatisfy({ hay.contains($0) }) else { continue }
             hits.append(f)
+            if hits.count == limit { return hits }
+        }
+        let inside = contentMatches(text.split(separator: " ").map(String.init))
+        guard !inside.ranked.isEmpty, inside.perWord.count == words.count else { return hits }
+        let known = Set(hits.map(\.id))
+        let byID = Dictionary(uniqueKeysWithValues: moved.map { ($0.id, $0) })
+        for id in inside.ranked where !known.contains(id) {
+            guard let f = byID[id], let hay = haystacks?[id],
+                  zip(words, inside.perWord).allSatisfy({ hay.contains($0) || $1.contains(id) }) else { continue }
+            hits.append(f)
             if hits.count == limit { break }
         }
         return hits
+    }
+
+    private func contentMatches(_ words: [String]) -> (perWord: [Set<Int>], ranked: [Int]) {
+        if let last = contentSearch, last.words == words { return (last.perWord, last.ranked) }
+        let found = Sources.contentMatches(words)
+        contentSearch = (words, found.perWord, found.ranked)
+        return found
     }
 
     /// Lower case and without accents, so “resume” finds “Résumé”.
@@ -475,7 +504,10 @@ final class AppState {
 
     /// The button next to a message: take back what was just done.
     func perform(_ followUp: CommandResult.FollowUp) {
-        runCLI(followUp.title, followUp.args) { followUp.done }
+        runCLI(followUp.title, followUp.args) { [self] in
+            if followUp.args.first == "restore" { loadCleanup() }  // what came out of the Trash is listed again
+            return followUp.done
+        }
     }
 
     func undo(_ files: [FileItem]) {
@@ -659,22 +691,32 @@ final class AppState {
         NSWorkspace.shared.open(config.root)
     }
     func reveal(_ file: FileItem) {
-        guard stillThere(file) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([file.currentURL])
+        withFile(file) { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    }
+
+    func revealPath(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     func open(_ file: FileItem) {
-        guard stillThere(file) else { return }
-        NSWorkspace.shared.open(file.currentURL)
+        withFile(file) { NSWorkspace.shared.open($0) }
     }
 
-    /// Moved or deleted outside Tidywise? Then say so instead of doing nothing.
-    private func stillThere(_ file: FileItem) -> Bool {
-        if FileManager.default.fileExists(atPath: file.currentURL.path) { return true }
-        result = CommandResult(title: file.name,
-                               output: "It isn't in “\(Paths.short(file.currentURL.deletingLastPathComponent().path))” anymore – moved or deleted outside Tidywise.",
-                               failed: true)
-        return false
+    /// Does something with the file where it is now. Renamed or moved in Finder? Then Tidywise looks where it
+    /// went first – and says so if it can't be found.
+    private func withFile(_ file: FileItem, _ action: @escaping @MainActor (URL) -> Void) {
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        if exists(file.currentURL) { return action(file.currentURL) }
+        Task {
+            if file.status == "moved" {
+                _ = await Shell.runAsync(Paths.cli.path, ["locate"])
+                await refreshData()
+                if let now = files.first(where: { $0.id == file.id }), exists(now.currentURL) { return action(now.currentURL) }
+            }
+            result = CommandResult(title: file.name,
+                                   output: "It isn't in “\(Paths.short(file.currentURL.deletingLastPathComponent().path))” anymore, and Tidywise can't find it – deleted, or moved to another drive.",
+                                   failed: true)
+        }
     }
 
     /// The folder with shortcuts to everything sorted lately (the CLI keeps it current).

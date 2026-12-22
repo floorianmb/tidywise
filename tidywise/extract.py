@@ -21,7 +21,9 @@ PLAIN_EXT = {
     ".jsx", ".css", ".sh", ".swift", ".java", ".c", ".cpp", ".h", ".go", ".rs", ".sql", ".log", ".tex", ".ini",
 }
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".tif", ".tiff", ".bmp"}
-TEXT_LIMIT = 2500
+TEXT_LIMIT = 2500         # characters the model gets to see
+INDEX_LIMIT = 100_000     # characters of a file that the search can find
+INDEX_PAGES = 60          # pages of a PDF, sheets or slides
 
 
 def _run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
@@ -71,13 +73,13 @@ def where_froms(p: Path) -> list[str]:
         return []
 
 
-def _clean(text: str) -> str:
+def _clean(text: str, limit: int) -> str:
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n", text)
-    return text.strip()[:TEXT_LIMIT]
+    return text.strip()[:limit]
 
 
-def _pdf_text(p: Path) -> str:
+def _pdf_text(p: Path, limit: int, pages: int) -> str:
     try:
         import logging
 
@@ -88,25 +90,25 @@ def _pdf_text(p: Path) -> str:
     try:
         reader = PdfReader(str(p))
         parts = []
-        for page in reader.pages[:4]:
+        for page in reader.pages[:pages]:
             parts.append(page.extract_text() or "")
-            if sum(map(len, parts)) > TEXT_LIMIT:
+            if sum(map(len, parts)) > limit:
                 break
-        return _clean("\n".join(parts))
+        return _clean("\n".join(parts), limit)
     except Exception:  # noqa: BLE001
         return ""
 
 
-def _office_xml_text(p: Path, prefix: str) -> str:
+def _office_xml_text(p: Path, prefix: str, limit: int, parts: int) -> str:
     try:
         with zipfile.ZipFile(p) as z:
             names = sorted(n for n in z.namelist() if n.startswith(prefix) and n.endswith(".xml"))
             out = []
-            for n in names[:15]:
+            for n in names[:parts]:
                 xml = z.read(n).decode("utf-8", errors="replace")
                 pieces = re.findall(r"<a:t>([^<]*)</a:t>|<t[^>]*>([^<]*)</t>", xml)
                 out.append(" ".join(a or b for a, b in pieces))
-            return _clean("\n".join(out))
+            return _clean("\n".join(out), limit)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -121,20 +123,30 @@ def _zip_listing(p: Path) -> str:
 
 
 def text_excerpt(p: Path) -> str:
+    """The beginning of the text – what the model gets to see."""
+    return _text(p, TEXT_LIMIT, pages=4, parts=15)
+
+
+def full_text(p: Path) -> str:
+    """The text for the search: as much as there is, up to a generous limit."""
+    return _text(p, INDEX_LIMIT, pages=INDEX_PAGES, parts=INDEX_PAGES)
+
+
+def _text(p: Path, limit: int, pages: int, parts: int) -> str:
     ext = p.suffix.lower()
     try:
         if ext == ".pdf":
-            return _pdf_text(p)
+            return _pdf_text(p, limit, pages)
         if ext in TEXTUTIL_EXT:
             r = _run(["textutil", "-noload", "-convert", "txt", "-stdout", str(p)])
-            return _clean(r.stdout.decode("utf-8", errors="replace")) if r.returncode == 0 else ""
+            return _clean(r.stdout.decode("utf-8", errors="replace"), limit) if r.returncode == 0 else ""
         if ext == ".pptx":
-            return _office_xml_text(p, "ppt/slides/slide")
+            return _office_xml_text(p, "ppt/slides/slide", limit, parts)
         if ext == ".xlsx":
-            return _office_xml_text(p, "xl/sharedStrings")
+            return _office_xml_text(p, "xl/sharedStrings", limit, parts)
         if ext in PLAIN_EXT:
             with open(p, "rb") as fh:
-                return _clean(fh.read(TEXT_LIMIT * 2).decode("utf-8", errors="replace"))
+                return _clean(fh.read(limit * 2).decode("utf-8", errors="replace"), limit)
         if zipfile.is_zipfile(p):  # .zip, but also containers that are zip files underneath
             return _zip_listing(p)
     except Exception:  # noqa: BLE001

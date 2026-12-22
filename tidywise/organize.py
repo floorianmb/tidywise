@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import extract, llm, telemetry
+from . import extract, learn, llm, locate, names, telemetry
 from .config import Config
 from .store import Store, now_iso
 
@@ -22,6 +22,8 @@ NEW_TOPIC = "new"
 SYSTEM = """You sort files from a person's Mac into topics.
 You get the file name, where it came from (download URL), a text excerpt and sometimes an image.
 Choose exactly ONE topic from the list. Only if none really fits, choose "new" and suggest a short topic name.
+new_topic: only with "new" or "{fallback}" – a broad topic of 1 or 2 words in {language} that this file and others like it
+would belong to, e.g. "Housing" or "Recipes". Empty if the file is too unclear for that.
 summary: one sentence in {language} saying what the file is about (specific, with proper names, course, project etc.).
 keywords: 3–6 keywords in {language} that someone would search for later.
 confidence: 0.0–1.0, how sure the classification is.
@@ -81,11 +83,11 @@ def redact_keywords(keywords: list) -> list[str]:
 
 def _system(cfg: Config) -> str:
     """The fixed instructions, plus the sentence the person has written about themselves."""
-    return SYSTEM.replace("{language}", cfg.summary_language) + (f"\n\nAbout the person (background only): {cfg.profile}" if cfg.profile else "")
+    return SYSTEM.replace("{language}", cfg.summary_language).replace("{fallback}", cfg.fallback) + (f"\n\nAbout the person (background only): {cfg.profile}" if cfg.profile else "")
 
 
-def _schema(cfg: Config) -> dict:
-    return {
+def _schema(cfg: Config, rename: bool = False) -> dict:
+    schema = {
         "type": "object",
         "properties": {
             "topic": {"type": "string", "enum": cfg.slugs + [NEW_TOPIC]},
@@ -96,6 +98,10 @@ def _schema(cfg: Config) -> dict:
         },
         "required": ["topic", "summary", "keywords", "confidence"],
     }
+    if rename:
+        schema["properties"]["better_name"] = {"type": "string"}
+        schema["required"].append("better_name")
+    return schema
 
 
 def _topics_text(cfg: Config) -> str:
@@ -174,16 +180,28 @@ def candidates(cfg: Config, store: Store | None = None) -> list[Path]:
     return _scan_watch(cfg, kept_paths(store)).ready
 
 
-def classify(cfg: Config, p: Path) -> dict:
+def classify(cfg: Config, p: Path, store: Store | None = None) -> dict:
+    """Ask the model about a file. With `store`, similar files the person has sorted go along as examples."""
     info, images = extract.describe(p)
-    user = "Topics:\n" + _topics_text(cfg) + "\n\nFile:\n" + json.dumps(info, ensure_ascii=False, indent=1)
+    sources = info.get("downloaded_from") or []
+    rename = cfg.suggest_names and names.says_nothing(p.name)
+    system = _system(cfg) + (names.INSTRUCTION.replace("{language}", cfg.summary_language) if rename else "")
+    schema = _schema(cfg, rename)
+    user = ("Topics:\n" + _topics_text(cfg)
+            + (learn.examples_text(learn.similar(cfg, store, p.name, sources)) if store else "")
+            + "\n\nFile:\n" + json.dumps(info, ensure_ascii=False, indent=1))
     try:
-        res = llm.chat_json(cfg, _system(cfg), user, _schema(cfg), images=images or None, kind="file", label=p.name)
+        res = llm.chat_json(cfg, system, user, schema, images=images or None, kind="file", label=p.name)
     except llm.LLMError:
         if not images:
             raise
-        res = llm.chat_json(cfg, _system(cfg), user, _schema(cfg), kind="file", label=p.name)  # fallback without the image
-    res["source_url"] = (info.get("downloaded_from") or [None])[0]
+        res = llm.chat_json(cfg, system, user, schema, kind="file", label=p.name)  # fallback without the image
+    if res.get("topic") not in (NEW_TOPIC, cfg.fallback):  # an idea next to a fitting topic is noise
+        res["new_topic"] = None
+    res["source_url"] = (sources or [None])[0]
+    res["better_name"] = names.suggestion(str(res.get("better_name") or ""), p.name) if rename else None
+    if rule := learn.rule_for(cfg, sources):  # the person's rule beats the model's opinion
+        res.update(topic=rule.topic, new_topic=None, confidence=1.0)
     return res
 
 
@@ -228,6 +246,63 @@ def _follow_kept(cfg: Config, store: Store) -> None:
         store.commit()
 
 
+def follow_moved(cfg: Config, store: Store) -> None:
+    """Sorted files the person renamed or moved in Finder: note where they are now. Dragged into another
+    topic's folder, a file gets that topic – and Tidywise learns from it. Dragged back into a folder Tidywise
+    looks in, it stays there, as if it had been put back in the app."""
+    taken = {_fold(r["cur_path"]) for r in store.moved()}
+    changed = False
+    for r in store.moved():
+        now = locate.identity(r["cur_path"])
+        if now:
+            if now != (r["ino"], r["birth"]):  # not noted yet, or saved anew under the same name
+                store.update_file(r["id"], ino=now[0], birth=now[1])
+                changed = True
+            continue
+        if not _missing(r["cur_path"]):
+            continue
+        path = locate.follow(cfg, r["ino"], r["birth"])
+        if path is None:
+            continue
+        path = _as_configured(cfg, path)
+        if _fold(path) in taken:
+            continue
+        taken.add(_fold(path))
+        fields: dict = {"cur_path": str(path)}
+        if path.name != Path(r["cur_path"]).name:  # the person's own name for it: also where it is put back to
+            fields.update(name=path.name, new_name=None, orig_path=str(Path(r["orig_path"]).with_name(path.name)))
+        if path.parent in cfg.watch:
+            store.drop_planned(str(path))  # suggested under its new place before we caught up
+            fields.update(status="kept", orig_path=str(path), name=path.name)
+        elif (topic := _topic_of(cfg, path)) and (topic != r["topic"] or Path(r["cur_path"]).parent == cfg.inbox_dir):
+            learn.remember(store, r, topic)
+            fields.update(topic=topic, confidence=1.0, new_topic=None)
+        store.update_file(r["id"], **fields)
+        store.log_move("follow", r["id"], r["cur_path"], str(path))
+        changed = True
+    if changed:
+        store.commit()
+
+
+def _as_configured(cfg: Config, path: Path) -> Path:
+    """macOS answers with the real path (/private/tmp/…). Spell it the way the settings spell their folders."""
+    for folder in [cfg.root, *cfg.watch]:
+        try:
+            return folder / path.relative_to(folder.resolve())
+        except (ValueError, OSError):
+            continue
+    return path
+
+
+def _topic_of(cfg: Config, path: Path) -> str | None:
+    """The topic whose folder a file is in – also below a year or month subfolder."""
+    try:
+        slug = path.relative_to(cfg.topics_dir).parts[0]
+    except ValueError:
+        return None
+    return slug if slug in cfg.slugs else None
+
+
 def _forget_vanished_kept(cfg: Config, store: Store, blocked: set[Path]) -> None:
     """A kept file that was deleted or moved away needs no entry any more. Only where the folder itself can
     be seen: while a drive is unplugged or a folder is renamed for a moment, nobody knows whether the file is gone."""
@@ -242,6 +317,7 @@ def _forget_vanished_kept(cfg: Config, store: Store, blocked: set[Path]) -> None
 
 def plan(cfg: Config, store: Store, verbose: bool = True) -> list:
     """Classify all candidates and store them as 'planned'. Moves nothing."""
+    follow_moved(cfg, store)
     _follow_kept(cfg, store)
     scan = _scan_watch(cfg, kept_paths(store))
     _forget_vanished_kept(cfg, store, scan.blocked)
@@ -279,7 +355,7 @@ def plan(cfg: Config, store: Store, verbose: bool = True) -> list:
         if verbose:
             print(f"  [{i}/{len(found)}] {p.name}", flush=True)
         try:
-            res = classify(cfg, p)
+            res = classify(cfg, p, store)
         except (llm.LLMError, OSError) as e:
             print(f"  ! {p.name}: {e}")
             continue
@@ -288,7 +364,7 @@ def plan(cfg: Config, store: Store, verbose: bool = True) -> list:
             topic=res.get("topic"), new_topic=(res.get("new_topic") or None),
             summary=redact(str(res.get("summary") or "")).strip(),
             keywords=redact_keywords(res.get("keywords") or []), source_url=res.get("source_url"),
-            confidence=float(res.get("confidence") or 0),
+            confidence=float(res.get("confidence") or 0), new_name=res.get("better_name"),
         )
         store.commit()
     return store.planned()
@@ -349,7 +425,8 @@ def apply(cfg: Config, store: Store, ids: list[int] | None = None, automatic: bo
         dst = _unique(destination(cfg, row))
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
-        store.update_file(row["id"], cur_path=str(dst), status="moved", moved_at=now_iso())
+        ino, birth = locate.identity(dst) or (None, None)
+        store.update_file(row["id"], cur_path=str(dst), status="moved", moved_at=now_iso(), ino=ino, birth=birth)
         store.log_move("move", row["id"], str(src), str(dst))
         store.commit()
         done.append((str(src), str(dst)))
@@ -359,29 +436,74 @@ def apply(cfg: Config, store: Store, ids: list[int] | None = None, automatic: bo
 def set_topic(cfg: Config, store: Store, file_id: int, topic: str) -> None:
     if topic not in cfg.slugs:
         raise SystemExit(f"Unknown topic '{topic}'. Available: {', '.join(cfg.slugs)}")
+    follow_moved(cfg, store)
     row = store.get_file(file_id)
     if not row:
         raise SystemExit(f"No file with no. {file_id}")
     if row["status"] == "planned":
-        store.update_file(file_id, topic=topic, confidence=1.0)
+        learn.remember(store, row, topic)
+        store.update_file(file_id, topic=topic, confidence=1.0, new_topic=None)
     elif row["status"] == "moved":  # already moved: move it to the new topic
         src = Path(row["cur_path"])
         if not src.exists():
             raise SystemExit(f"File no longer found at {src}")
+        learn.remember(store, row, topic)
         target_dir = topic_folder(cfg, topic, row["mtime"])
         if src.parent == target_dir:
-            store.update_file(file_id, topic=topic, confidence=1.0)
+            store.update_file(file_id, topic=topic, confidence=1.0, new_topic=None)
         else:
             dst = _unique(target_dir / row["name"])
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
-            store.update_file(file_id, topic=topic, confidence=1.0, cur_path=str(dst))
+            _moved_to(store, file_id, dst, topic=topic, confidence=1.0, new_topic=None)
             store.log_move("retopic", file_id, str(src), str(dst))
+    elif row["status"] == "trashed":
+        raise SystemExit(f"No. {file_id} is in the Trash.")
     elif row["status"] == "kept":
         raise SystemExit(f"No. {file_id} stays where it is. Let Tidywise sort it again first: tidywise unkeep {file_id}")
     else:
         raise SystemExit(f"No. {file_id} was already put back – scan again to sort it.")
     store.commit()
+
+
+def _moved_to(store: Store, file_id: int, path: Path, **fields) -> None:
+    """Note where Tidywise just put a sorted file (on another drive it is a new file to the disk)."""
+    ino, birth = locate.identity(path) or (None, None)
+    store.update_file(file_id, cur_path=str(path), ino=ino, birth=birth, **fields)
+
+
+def rename(cfg: Config, store: Store, file_id: int, name: str | None = None, back: bool = False) -> str:
+    """Give a file a better name: the suggested one, or `name`. A suggestion that hasn't been moved yet only
+    gets it on the way to its topic. `back` returns to the name the file came with. Returns the name."""
+    follow_moved(cfg, store)
+    row = store.get_file(file_id)
+    if not row or row["status"] not in ("planned", "moved"):
+        raise SystemExit(f"No. {file_id} is neither a suggestion nor a sorted file.")
+    original = Path(row["orig_path"]).name
+    if back:
+        new = original
+    elif name:
+        new = names.clean(name, row["name"]) or row["name"]
+    elif row["new_name"]:
+        new = row["new_name"]
+    else:
+        raise SystemExit(f"There is no suggested name for no. {file_id}. Give one: tidywise rename {file_id} \"New name\"")
+    # Going back keeps the better name as a suggestion; taking it uses it up.
+    fields = {"name": new, "new_name": row["name"] if back and row["name"] != original else None}
+    if row["status"] == "planned":
+        store.update_file(file_id, **fields)
+    else:
+        src = Path(row["cur_path"])
+        if not src.exists():
+            raise SystemExit(f"File no longer found at {src}")
+        # Only the capitals differ: to macOS that is the same file, so there is nothing to make room for.
+        wanted = src.with_name(new)
+        dst = wanted if _fold(wanted) == _fold(src) else _unique(wanted)
+        os.rename(src, dst)
+        _moved_to(store, file_id, dst, **fields)
+        store.log_move("rename", file_id, str(src), str(dst))
+    store.commit()
+    return new
 
 
 def _put_back(store: Store, row, keep: bool) -> tuple[str, str] | None:
@@ -393,7 +515,7 @@ def _put_back(store: Store, row, keep: bool) -> tuple[str, str] | None:
     dst = _unique(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
-    store.update_file(row["id"], cur_path=str(dst), status="kept" if keep else "undone")
+    store.update_file(row["id"], cur_path=str(dst), name=dst.name, status="kept" if keep else "undone")
     store.log_move("undo", row["id"], str(src), str(dst))
     store.commit()
     return str(src), str(dst)
@@ -403,6 +525,7 @@ def undo(cfg: Config, store: Store, last: int | None = None, ids: list[int] | No
          keep: bool = True) -> list[tuple[str, str]]:
     """Put sorted files back. With `keep` (the default) they then stay there: without it the next run would
     find them again and sort them straight back."""
+    follow_moved(cfg, store)
     rows = list(reversed(store.moved()))
     if ids:
         rows = [r for r in rows if r["id"] in ids]
@@ -435,7 +558,7 @@ def _keep_path(cfg: Config, store: Store, given: Path) -> str:
         return str(path)
     planned = next((r for r in store.planned() if r["orig_path"] == str(path)), None)
     if planned:
-        store.update_file(planned["id"], status="kept", cur_path=str(path))
+        store.update_file(planned["id"], status="kept", cur_path=str(path), name=path.name)
     else:  # no topic, no summary: nobody has read it, and now nobody will
         store.add_planned(orig_path=str(path), cur_path=str(path), name=path.name, ext=path.suffix.lower(),
                           size=st.st_size, mtime=st.st_mtime, status="kept", classified_at=None)
@@ -455,6 +578,7 @@ def keep(cfg: Config, store: Store, targets: list[int | str | Path]) -> list[str
     file that was already sorted goes back to where it came from first; a file Tidywise hasn't looked at yet
     is never read. Returns where each kept file sits."""
     out = []
+    follow_moved(cfg, store)
     for file_id in targets:
         if not isinstance(file_id, int):
             out.append(_keep_path(cfg, store, Path(file_id)))
@@ -463,7 +587,7 @@ def keep(cfg: Config, store: Store, targets: list[int | str | Path]) -> list[str
         if not row:
             raise SystemExit(f"No file with no. {file_id}")
         if row["status"] == "planned":
-            store.update_file(file_id, status="kept", cur_path=row["orig_path"])
+            store.update_file(file_id, status="kept", cur_path=row["orig_path"], name=Path(row["orig_path"]).name)
             store.commit()
             out.append(row["orig_path"])
         elif row["status"] == "moved":

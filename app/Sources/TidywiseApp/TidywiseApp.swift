@@ -224,6 +224,7 @@ struct ContentView: View {
                     row(.review)
                     row(.files)
                     if state.config.linksEnabled || !state.links.isEmpty { row(.links) }
+                    row(.cleanup)
                 }
                 Section("In the background") {
                     row(.system)
@@ -239,6 +240,7 @@ struct ContentView: View {
                 case .review: ReviewView()
                 case .files: FilesView()
                 case .links: LinksView()
+                case .cleanup: CleanupView()
                 case .system: SystemView()
                 case .settings: SettingsView()
                 }

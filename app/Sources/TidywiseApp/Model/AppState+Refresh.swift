@@ -147,7 +147,11 @@ extension AppState {
             work["file_reads", default: 0] += 1
             setFiles(snap.files)
             if snap.calls != calls { calls = snap.calls }
-            if snap.meta != meta { meta = snap.meta }
+            if snap.meta != meta {
+                if snap.meta["hints"] != meta["hints"] { hints = Hints.decode(snap.meta["hints"]) }
+                meta = snap.meta
+            }
+            contentSearch = nil  // the text index may have grown without any file changing
             noteNewMoves()
         }
         // The link collection is the big table: only while someone can see it, and not after every single

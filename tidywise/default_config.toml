@@ -23,6 +23,11 @@ subfolders = "none"
 # How often the app checks while it is open (minutes).
 interval_minutes = 15
 skip_extensions = [".crdownload", ".download", ".part", ".partial", ".tmp", ".icloud", ".ds_store", ".localized"]
+# Suggest a better name for files called "scan_0043" or the like. Only ever a suggestion.
+suggest_names = true
+# Keep the text of sorted files in Tidywise's database on this Mac, so that a search also finds words inside
+# them. false deletes what is stored.
+index_content = true
 
 # The local AI model (name as in `ollama pull`) and the address of Ollama.
 model = "gemma4:e4b-it-qat"

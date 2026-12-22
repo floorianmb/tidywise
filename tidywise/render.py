@@ -150,7 +150,9 @@ def _recent_links(cfg: Config, store: Store, moved) -> None:
         if not r["cur_path"] or (r["moved_at"] or "") < since:
             continue
         target = Path(r["cur_path"])
-        if not target.is_file():  # moved or deleted outside Tidywise
+        if not target.is_file():  # deleted, or moved where Tidywise doesn't follow
+            continue
+        if cfg.root not in target.parents:  # the person took it out of the archive – they know where it is
             continue
         name = target.name
         where = _sorted_into(cfg, target)
